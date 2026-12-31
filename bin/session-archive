@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""session-archive — keep every Claude session whole, once, in one place.
+
+The record of a session is its transcript: every prompt, every output, every
+tool call and result, every permission decision. Claude Code writes it under
+<config dir>/projects/. This tool copies those files into one tree,
+
+    <archive>/<host>/<root>/<project>/<session>.jsonl    (and what sits beside it)
+
+and never removes or overwrites anything there. What Claude Code, rota or a
+person deletes later stays in the archive. A file that grew is extended; a file
+that was rewritten is kept twice (the old bytes as NAME.superseded-<time>).
+
+    session-archive init   DIR      once, by the owner: make DIR the archive
+    session-archive sweep           this machine's sessions -> the archive, when both
+                                    are on this machine (the servers)
+    session-archive push            send what the server lacks, over ssh (laptops)
+    session-archive verify          compare every source file with its archived copy
+    session-archive status          files, bytes, free space, per host
+    session-archive serve HOST      the receiving end of push; ssh runs it, not a person
+
+THE QUEUE IS THE TRANSCRIPT FOLDER. A machine that is off the network sends
+nothing and loses nothing: Claude Code keeps the files (cleanupPeriodDays), and
+the next push compares and sends what is missing. There is no spool and no state
+file to corrupt. A push that dies half way leaves a shorter copy, which is still
+a true prefix, and the next push extends it.
+
+IT NEVER READS A TRANSCRIPT. The format is Claude Code's own and changes between
+versions, so this moves bytes and compares sizes and hashes. Readers (Morph, a
+viewer, the miner) are built on the archive and can be rebuilt from it.
+
+IT CANNOT FILL A DISK IF FORGOTTEN. It refuses to write when the archive's
+filesystem has less than SESSION_ARCHIVE_MIN_FREE_GB free (default 20), or when
+one host's tree is over SESSION_ARCHIVE_HOST_MAX_GB (default 300). A refusal is
+loud (exit 3), and nothing is deleted to make room.
+
+IT RUNS OUTSIDE CLAUDE. A contained session cannot reach the network or write
+outside its project, and auto mode guards transcript files. A user service or a
+person runs this; no hook does.
+
+Settings, all optional, from the environment:
+  SESSION_ARCHIVE_DIR          the archive on this machine (default ~/claude-archive)
+  SESSION_ARCHIVE_TO           ssh target for push and for verify --remote. Several names
+                               for the one server may be given, space separated (its name
+                               at home, then on the tailnet); push uses the first that answers
+  SESSION_ARCHIVE_HOST         this machine's name in the tree (default: hostname, short).
+                               Machines that share one home directory must share one
+                               name here, and only one of them may sweep.
+  SESSION_ARCHIVE_ROOTS        name=path pairs, colon separated, replacing the default
+                               roots (~/.claude/projects and each rota seat's projects)
+  SESSION_ARCHIVE_SSH          the ssh command (default: ssh -o BatchMode=yes
+                               -o ConnectTimeout=8)
+  SESSION_ARCHIVE_MIN_FREE_GB, SESSION_ARCHIVE_HOST_MAX_GB   the two refusals above
+
+Least access for a laptop's key, in the server's ~/.ssh/authorized_keys:
+  command="$HOME/.claude/bin/session-archive serve LAPTOPNAME",restrict ssh-ed25519 AAAA...
+That key can add to LAPTOPNAME's folder and do nothing else: serve takes its
+host from that line, never from the client, and it cannot delete or overwrite.
+
+Exit codes: 0 done (or the server was not reachable: nothing sent, nothing
+lost); 1 verify found a missing or different file; 2 usage or setup error;
+3 refused for space.
+
+STDLIB ONLY, Python 3.8 floor.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from typing import IO, Any, Dict, Iterator, List, Optional, Tuple
+
+MARKER = ".session-archive"
+LOCK = ".lock"
+SUPERSEDED = ".superseded-"
+CHUNK = 1024 * 1024
+MAX_HEADER = 64 * 1024
+HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+GB = 1024 ** 3
+
+
+class Refused(Exception):
+    """The archive will not take more bytes. Nothing was deleted."""
+
+
+class Setup(Exception):
+    """The tool cannot run as asked."""
+
+
+def say(text: str) -> None:
+    sys.stderr.write("session-archive: " + text + "\n")
+    sys.stderr.flush()
+
+
+# --- settings -----------------------------------------------------------------
+
+def env_gb(name: str, default: float) -> int:
+    try:
+        return int(float(os.environ.get(name, "") or default) * GB)
+    except ValueError:
+        raise Setup("{} is not a number".format(name))
+
+
+def host_name(given: Optional[str] = None) -> str:
+    name = given or os.environ.get("SESSION_ARCHIVE_HOST") or socket.gethostname().split(".")[0]
+    if not HOST_NAME.match(name):
+        raise Setup("host name {!r} is not a plain name".format(name))
+    return name
+
+
+def archive_dir(given: Optional[str] = None) -> str:
+    path = given or os.environ.get("SESSION_ARCHIVE_DIR") or "~/claude-archive"
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def require_archive(path: str) -> None:
+    """The root must exist and carry the marker. A typo, or a share that is not
+    mounted, then stops the run instead of starting a second archive."""
+    if not os.path.isfile(os.path.join(path, MARKER)):
+        raise Setup("{} is not an archive (no {} file). The owner makes one with: "
+                    "session-archive init {}".format(path, MARKER, shlex.quote(path)))
+
+
+def roots(home: Optional[str] = None) -> List[Tuple[str, str]]:
+    """(name, folder) for every place this machine keeps sessions."""
+    spec = os.environ.get("SESSION_ARCHIVE_ROOTS")
+    if spec:
+        found = []
+        for pair in spec.split(":"):
+            if not pair:
+                continue
+            name, _, path = pair.partition("=")
+            if not name or not path or safe_rel(name) != name or "/" in name:
+                raise Setup("SESSION_ARCHIVE_ROOTS: {!r} is not name=path".format(pair))
+            found.append((name, os.path.expanduser(path)))
+        return found
+    home = home or os.path.expanduser("~")
+    found = [("claude", os.path.join(home, ".claude", "projects"))]
+    seen = {os.path.realpath(found[0][1])}
+    for seat in sorted(glob.glob(os.path.join(home, ".rota", "profiles", "*", "projects"))):
+        profile = os.path.dirname(seat)
+        if os.path.islink(profile):
+            continue  # an alias (primary -> a seat): the same files under a second name
+        real = os.path.realpath(seat)
+        name = "rota-" + os.path.basename(profile)
+        if real not in seen and safe_rel(name) == name:
+            seen.add(real)
+            found.append((name, seat))
+    return [(name, path) for name, path in found if os.path.isdir(path)]
+
+
+def small_logs(home: Optional[str] = None) -> List[Tuple[str, str]]:
+    """(relative path, file) for the audit files that ride along: what the
+    guardrail waived and what the classifier refused."""
+    home = home or os.path.expanduser("~")
+    base = os.path.join(home, ".claude")
+    out = []
+    for name in ("waived.jsonl", "denials.jsonl", "denials.jsonl.1"):
+        path = os.path.join(base, name)
+        if os.path.isfile(path):
+            out.append(("logs/" + name, path))
+    for path in sorted(glob.glob(os.path.join(base, "checkpoints-contained", "*", "waived.jsonl"))):
+        project = os.path.basename(os.path.dirname(path))
+        rel = "logs/contained/{}/waived.jsonl".format(project)
+        if safe_rel(rel) == rel:
+            out.append((rel, path))
+    return out
+
+
+# --- paths --------------------------------------------------------------------
+
+def safe_rel(path: str) -> Optional[str]:
+    """The path, if it is a plain relative one that cannot leave its folder."""
+    if not isinstance(path, str) or not path or len(path) > 1024 or "\x00" in path or "\n" in path:
+        return None
+    if path.startswith("/") or path.startswith("~"):
+        return None
+    parts = path.split("/")
+    for part in parts:
+        # No hidden names at all: that covers ".", "..", the lock and the marker.
+        if not part or part.startswith("."):
+            return None
+    if SUPERSEDED in parts[-1] or ".part-" in parts[-1]:
+        return None
+    return path
+
+
+def destination(base: str, rel: str) -> str:
+    """Where rel lives under base. Refuses a path that would leave base, through
+    the name or through a link somebody planted."""
+    clean = safe_rel(rel)
+    if clean is None:
+        raise ValueError("not a safe relative path: {!r}".format(rel))
+    parts = clean.split("/")
+    current = base
+    try:
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            if current in _FOLDERS:
+                continue
+            if os.path.islink(current):
+                raise ValueError("a link stands in the path: {!r}".format(rel))
+            if not os.path.isdir(current):
+                os.mkdir(current, 0o700)  # fails if a file has the name
+            _FOLDERS.add(current)
+        dest = os.path.join(current, parts[-1])
+        if os.path.islink(dest) or (os.path.exists(dest) and not os.path.isfile(dest)):
+            raise ValueError("not a regular file in the archive: {!r}".format(rel))
+    except OSError as error:
+        raise ValueError("cannot place {!r}: {}".format(rel, error.strerror))
+    return dest
+
+
+_FOLDERS: set = set()  # folders this run has already checked and found real
+
+
+def source_files(root: str) -> Iterator[Tuple[str, str]]:
+    """(relative path, file) for every regular file under root that is part of
+    the record. `memory/` is not: those files are rewritten in place, and they
+    are notes, not sessions."""
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != "memory" and not d.startswith("."))
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            path = os.path.join(folder, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            if safe_rel(rel) == rel:
+                yield rel, path
+
+
+def everything(home: Optional[str] = None) -> Iterator[Tuple[str, str]]:
+    """(path inside this host's tree, file) for all of this machine's record."""
+    for name, root in roots(home):
+        for rel, path in source_files(root):
+            yield name + "/" + rel, path
+    for rel, path in small_logs(home):
+        yield rel, path
+
+
+# --- bytes --------------------------------------------------------------------
+
+def sha256_of(path: str, length: Optional[int] = None) -> str:
+    """Hash of the file's first `length` bytes (all of it when None)."""
+    digest = hashlib.sha256()
+    left = length
+    with open(path, "rb") as handle:
+        while left is None or left > 0:
+            block = handle.read(CHUNK if left is None else min(CHUNK, left))
+            if not block:
+                break
+            digest.update(block)
+            if left is not None:
+                left -= len(block)
+    return digest.hexdigest()
+
+
+def stamp() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def set_aside(dest: str) -> str:
+    """Keep the bytes that are there under another name. Never deleted."""
+    target = dest + SUPERSEDED + stamp()
+    count = 1
+    while os.path.exists(target):
+        count += 1
+        target = "{}{}{}-{}".format(dest, SUPERSEDED, stamp(), count)
+    os.rename(dest, target)
+    return target
+
+
+def copy_bytes(source: IO[bytes], dest: IO[bytes], length: int) -> int:
+    """Copy exactly `length` bytes, or fewer if the source ends first."""
+    done = 0
+    while done < length:
+        block = source.read(min(CHUNK, length - done))
+        if not block:
+            break
+        dest.write(block)
+        done += len(block)
+    return done
+
+
+def store_local(path: str, dest: str) -> Tuple[str, int]:
+    """Bring dest up to date with the file at path. Returns (what happened,
+    bytes written). What happened is one of: new, same, grew, superseded."""
+    info = os.stat(path)
+    size, mtime = info.st_size, int(info.st_mtime)
+    action = "new"
+    offset = 0
+    try:
+        have: Optional[os.stat_result] = os.stat(dest)
+    except FileNotFoundError:
+        have = None
+    if have is not None and have.st_size == 0:
+        if size == 0:
+            return "same", 0
+        have = None  # an empty copy holds nothing to keep
+    if have is not None:
+        if have.st_size == size:
+            if int(have.st_mtime) == mtime:
+                return "same", 0  # two stats and no write: most files, every sweep
+            if sha256_of(dest) == sha256_of(path, size):
+                os.utime(dest, (mtime, mtime))  # once, so the next sweep is cheap
+                return "same", 0
+            set_aside(dest)
+            action = "superseded"
+        elif have.st_size < size and sha256_of(dest) == sha256_of(path, have.st_size):
+            action, offset = "grew", have.st_size
+        else:
+            set_aside(dest)
+            action = "superseded"
+    with open(path, "rb") as source:
+        source.seek(offset)
+        if offset:
+            with open(dest, "ab") as out:
+                written = copy_bytes(source, out, size - offset)
+        else:
+            part = "{}.part-{}".format(dest, os.getpid())
+            with open(part, "wb") as out:
+                written = copy_bytes(source, out, size)
+            os.replace(part, dest)
+    os.utime(dest, (mtime, mtime))
+    return action, written
+
+
+# --- the archive side -----------------------------------------------------------
+
+def live_files(base: str) -> Iterator[Tuple[str, int]]:
+    """(relative path, size) for every current file in one host's tree."""
+    if not os.path.isdir(base):
+        return
+    for folder, dirs, files in os.walk(base):
+        dirs.sort()
+        for name in sorted(files):
+            if name in (LOCK, MARKER) or SUPERSEDED in name or ".part-" in name:
+                continue
+            path = os.path.join(folder, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            yield os.path.relpath(path, base).replace(os.sep, "/"), os.path.getsize(path)
+
+
+def tree_bytes(base: str) -> int:
+    total = 0
+    for folder, _dirs, files in os.walk(base):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+class Budget:
+    """The room one run has. Asked before every file, not once per run: one
+    connection with one check could otherwise store any amount."""
+
+    def __init__(self, archive: str, host_base: str) -> None:
+        self.archive = archive
+        self.floor = env_gb("SESSION_ARCHIVE_MIN_FREE_GB", 20)
+        self.cap = env_gb("SESSION_ARCHIVE_HOST_MAX_GB", 300)
+        self.used = tree_bytes(host_base) if os.path.isdir(host_base) else 0
+
+    def refuse(self, incoming: int = 0) -> Optional[str]:
+        """None when `incoming` more bytes fit, else the reason they do not."""
+        free = shutil.disk_usage(self.archive).free
+        if free - incoming < self.floor:
+            return "the archive's filesystem has {:.1f} GB free, under the floor of {:.1f} GB".format(
+                free / GB, self.floor / GB)
+        if self.used + incoming > self.cap:
+            return "this host's tree holds {:.1f} GB, over its cap of {:.1f} GB".format(
+                self.used / GB, self.cap / GB)
+        return None
+
+    def wrote(self, count: int) -> None:
+        self.used += count
+
+
+def growth(path: str, dest: str) -> int:
+    """About how many bytes storing path at dest adds."""
+    size = os.path.getsize(path)
+    try:
+        have = os.path.getsize(dest)
+    except OSError:
+        return size
+    if have == size:
+        return 0
+    return size - have if have < size else size
+
+
+class Locked:
+    """One writer per host tree. A second run steps aside; it does not wait."""
+
+    def __init__(self, host_base: str) -> None:
+        os.makedirs(host_base, mode=0o700, exist_ok=True)
+        self.handle = open(os.path.join(host_base, LOCK), "a")
+        self.held = False
+
+    def __enter__(self) -> "Locked":
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held = True
+        except OSError as error:
+            if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                self.held = False  # another run has it
+            else:
+                # A share mounted without locks. Stepping aside here would mean
+                # never archiving at all, in silence. Go on, and say so: the
+                # units are pinned to one host, and a race costs a second copy
+                # at worst, never a lost one.
+                say("this filesystem gives no lock ({}); going on without one".format(
+                    error.strerror or error.errno))
+                self.held = True
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self.held:
+            try:
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        self.handle.close()
+
+
+# --- commands -----------------------------------------------------------------
+
+def cmd_init(args: argparse.Namespace) -> int:
+    path = os.path.abspath(os.path.expanduser(args.dir))
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if stat.S_IMODE(os.stat(path).st_mode) != 0o700:
+        os.chmod(path, 0o700)  # a folder that was there already, and wider
+    marker = os.path.join(path, MARKER)
+    if not os.path.exists(marker):
+        with open(marker, "w") as handle:
+            handle.write("session-archive: made {} on {}\n".format(stamp(), socket.gethostname()))
+    say("{} is an archive, private to its owner (mode 0700)".format(path))
+    return 0
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    archive = archive_dir(args.archive)
+    require_archive(archive)
+    host_base = os.path.join(archive, host_name(args.host))
+    budget = Budget(archive, host_base)
+    reason = budget.refuse()
+    if reason:
+        raise Refused(reason)
+    counts: Dict[str, int] = {"new": 0, "same": 0, "grew": 0, "superseded": 0, "failed": 0}
+    written = 0
+    with Locked(host_base) as lock:
+        if not lock.held:
+            say("another run holds this host's tree; nothing to do")
+            return 0
+        for rel, path in everything():
+            try:
+                dest = destination(host_base, rel)
+                reason = budget.refuse(growth(path, dest))
+                if reason:
+                    break
+                action, size = store_local(path, dest)
+            except (OSError, ValueError) as error:
+                counts["failed"] += 1
+                say("skipped {}: {}".format(rel, error))
+                continue
+            counts[action] += 1
+            written += size
+            budget.wrote(size)
+    say("sweep: {new} new, {grew} extended, {superseded} kept twice, {same} unchanged, "
+        "{failed} skipped; ".format(**counts) + "{:.1f} MB written".format(written / 1e6))
+    if reason:
+        raise Refused(reason + "; the sweep stopped there")
+    return 0 if not counts["failed"] else 2
+
+
+def read_header(stream: IO[bytes]) -> Optional[Dict[str, Any]]:
+    line = stream.readline(MAX_HEADER + 1)
+    if not line:
+        return None
+    if len(line) > MAX_HEADER or not line.endswith(b"\n"):
+        raise ValueError("a header line is too long or cut short")
+    value = json.loads(line.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("a header is not an object")
+    return value
+
+
+def write_line(stream: IO[bytes], value: Dict[str, Any]) -> None:
+    stream.write((json.dumps(value, sort_keys=True) + "\n").encode("utf-8"))
+    stream.flush()
+
+
+def discard(stream: IO[bytes], length: int) -> None:
+    while length > 0:
+        block = stream.read(min(CHUNK, length))
+        if not block:
+            raise ValueError("the stream ended inside a file")
+        length -= len(block)
+
+
+def receive_one(stream: IO[bytes], host_base: str, head: Dict[str, Any]) -> Tuple[str, int]:
+    """Store one file from the stream. The sender says where its bytes start
+    (`o`) and what the bytes before that hash to (`h`); they are appended only
+    if the archive holds exactly those bytes. Anything else is refused as
+    `needfull`, and the sender sends the whole file, which is kept beside the
+    old one. Nothing here can shorten or replace what the archive has."""
+    rel = head.get("p")
+    size, offset, mtime = head.get("s"), head.get("o"), head.get("m")
+    if not all(isinstance(n, int) and n >= 0 for n in (size, offset, mtime)) or offset > size:
+        raise ValueError("a header has bad numbers")
+    length = size - offset
+    try:
+        dest = destination(host_base, rel if isinstance(rel, str) else "")
+    except ValueError:
+        discard(stream, length)
+        return "rejected", 0
+    have = os.path.getsize(dest) if os.path.exists(dest) else None
+    if offset:
+        if have != offset or sha256_of(dest) != head.get("h"):
+            discard(stream, length)
+            return "needfull", 0
+        with open(dest, "ab") as out:
+            written = copy_bytes(stream, out, length)
+        action = "grew"
+    else:
+        part = "{}.part-{}".format(dest, os.getpid())
+        digest = hashlib.sha256()
+        written = 0
+        with open(part, "wb") as out:
+            while written < length:
+                block = stream.read(min(CHUNK, length - written))
+                if not block:
+                    break
+                out.write(block)
+                digest.update(block)
+                written += len(block)
+        if not have:
+            action = "new"  # nothing there, or an empty file
+            os.replace(part, dest)
+        elif have == written and sha256_of(dest) == digest.hexdigest():
+            os.remove(part)
+            action = "same"
+        elif have < written and sha256_of(dest) == sha256_of(part, have):
+            action = "grew"  # what is there is a true prefix of what came
+            os.replace(part, dest)
+        else:
+            set_aside(dest)
+            action = "superseded"
+            os.replace(part, dest)
+    if written != length:
+        raise ValueError("the stream ended inside a file")
+    os.utime(dest, (mtime, mtime))
+    return action, written
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """The receiving end. Reads and writes the protocol on stdin and stdout."""
+    archive = archive_dir(args.archive)
+    require_archive(archive)
+    host_base = os.path.join(archive, host_name(args.host))
+    hashes = args.hashes or os.environ.get("SSH_ORIGINAL_COMMAND", "").strip().endswith("--hashes")
+    out, stream = sys.stdout.buffer, sys.stdin.buffer
+    with Locked(host_base) as lock:
+        if not lock.held:
+            write_line(out, {"end": True, "refuse": "another run holds this host's tree"})
+            return 0
+        for rel, size in live_files(host_base):
+            row: Dict[str, Any] = {"p": rel, "s": size}
+            if hashes:
+                row["h"] = sha256_of(os.path.join(host_base, *rel.split("/")))
+            write_line(out, row)
+        budget = Budget(archive, host_base)
+        reason = None if hashes else budget.refuse()
+        write_line(out, {"end": True, "refuse": reason})
+        counts: Dict[str, Any] = {"new": 0, "same": 0, "grew": 0, "superseded": 0,
+                                  "rejected": 0, "needfull": [], "bytes": 0}
+        if reason or hashes:
+            return 3 if reason else 0
+        code = 0
+        try:
+            while True:
+                head = read_header(stream)
+                if head is None or head.get("done"):
+                    break
+                size, offset = head.get("s"), head.get("o")
+                if type(size) is int and type(offset) is int and 0 <= offset <= size:
+                    reason = budget.refuse(size - offset)
+                    if reason:
+                        # Stop reading: the sender sees the line below, or a closed pipe.
+                        counts["refuse"] = reason
+                        code = 3
+                        break
+                action, written = receive_one(stream, host_base, head)
+                budget.wrote(written)
+                if action == "needfull":
+                    counts["needfull"].append(head.get("p"))
+                else:
+                    counts[action] += 1
+                counts["bytes"] += written
+        except (ValueError, OSError) as error:
+            # A cut stream or a full disk. What arrived whole or in part is kept:
+            # a part of an append-only file is a true prefix of it.
+            counts["error"] = str(error)[:200]
+            code = 2
+        write_line(out, counts)
+    return code
+
+
+def ssh_command(target: str, hashes: bool = False) -> List[str]:
+    # No ConnectTimeout of our own: the owner's ssh config sets one per host
+    # (a name that picks its own path needs a longer one), and ours would win.
+    base = shlex.split(os.environ.get("SESSION_ARCHIVE_SSH") or "ssh -o BatchMode=yes")
+    remote = "~/.claude/bin/session-archive serve {}".format(shlex.quote(host_name()))
+    return base + [target, remote + (" --hashes" if hashes else "")]
+
+
+def read_manifest(proc: "subprocess.Popen[bytes]") -> Tuple[Dict[str, Dict[str, Any]], Optional[str], bool]:
+    """(files the server has, its refusal if any, whether it answered at all)."""
+    have: Dict[str, Dict[str, Any]] = {}
+    assert proc.stdout is not None
+    while True:
+        try:
+            row = read_header(proc.stdout)
+        except ValueError:
+            return have, None, False
+        if row is None:
+            return have, None, False
+        if row.get("end"):
+            return have, row.get("refuse"), True
+        if isinstance(row.get("p"), str):
+            have[row["p"]] = row
+
+
+def send_file(stream: IO[bytes], rel: str, path: str, offset: int) -> int:
+    info = os.stat(path)
+    size = info.st_size
+    if offset > size:
+        offset = 0
+    head = {"p": rel, "s": size, "o": offset, "m": int(info.st_mtime),
+            "h": sha256_of(path, offset) if offset else ""}
+    write_line(stream, head)
+    with open(path, "rb") as source:
+        source.seek(offset)
+        sent = copy_bytes(source, stream, size - offset)
+    if sent != size - offset:
+        # The file shrank while it was read. Pad nothing: end the stream, and the
+        # server keeps the true prefix it got. The next push sorts it out.
+        raise OSError("{} changed while it was sent".format(rel))
+    return sent
+
+
+def push_once(target: str, only_full: Optional[List[str]] = None) -> Tuple[int, Dict[str, Any]]:
+    """One connection. Returns (exit code, the server's summary)."""
+    try:
+        proc = subprocess.Popen(ssh_command(target), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError as error:
+        say("cannot start ssh ({}); nothing sent, nothing lost".format(error))
+        return 0, {}
+    assert proc.stdin is not None and proc.stdout is not None
+    have, refuse, answered = read_manifest(proc)
+    if not answered:
+        proc.stdin.close()
+        code = proc.wait()
+        if code == 255:  # ssh's own failure: off the network, or the host is down
+            say("{} is not reachable; nothing sent, nothing lost".format(target))
+            return 0, {}
+        say("{} answered but could not serve (exit {}); nothing sent, nothing lost. Does its archive "
+            "exist (session-archive init), and is ~/.claude there up to date?".format(target, code))
+        return 2, {}
+    if refuse:
+        proc.stdin.close()
+        proc.wait()
+        if "another run" in refuse:
+            say("the server is busy with this host's tree; nothing sent, nothing lost")
+            return 0, {}
+        raise Refused("the server refused: " + refuse)
+    sent = skipped = 0
+    try:
+        for rel, path in everything():
+            if only_full is not None and rel not in only_full:
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            there = have.get(rel)
+            if only_full is None and there is not None and there.get("s") == size:
+                skipped += 1
+                continue
+            offset = 0
+            if only_full is None and there is not None and 0 < there.get("s", 0) < size:
+                offset = there["s"]
+            try:
+                sent += send_file(proc.stdin, rel, path, offset)
+            except BrokenPipeError:
+                raise
+            except OSError as error:
+                say(str(error))
+                break
+        else:
+            write_line(proc.stdin, {"done": True})
+    except BrokenPipeError:
+        say("the connection dropped; what arrived is kept, the next push goes on from there")
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    summary: Dict[str, Any] = {}
+    try:
+        summary = read_header(proc.stdout) or {}
+    except ValueError:
+        summary = {}
+    proc.wait()
+    if summary.get("refuse"):
+        raise Refused("the server refused part way: {}; what it took is kept".format(summary["refuse"]))
+    summary["skipped"] = skipped
+    summary["sent"] = sent
+    return 0, summary
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    targets = (args.to or os.environ.get("SESSION_ARCHIVE_TO") or "").replace(",", " ").split()
+    if not targets:
+        raise Setup("no server named: pass --to HOST or set SESSION_ARCHIVE_TO")
+    # Several names for one server, tried in order: its name at home, then its
+    # name on the tailnet. The first that answers gets the push.
+    target, summary, worst = targets[0], {}, 0
+    for target in targets:
+        code, summary = push_once(target)
+        worst = max(worst, code)
+        if summary:
+            break
+    if not summary:
+        return worst
+    again = [p for p in summary.get("needfull", []) if isinstance(p, str)]
+    kept_twice = summary.get("superseded", 0)
+    if again:
+        _code, second = push_once(target, only_full=again)
+        kept_twice += second.get("superseded", 0)
+        summary["new"] = summary.get("new", 0) + second.get("new", 0)
+        summary["sent"] = summary.get("sent", 0) + second.get("sent", 0)
+        summary["rejected"] = summary.get("rejected", 0) + second.get("rejected", 0)
+    say("push to {}: {} new, {} extended, {} kept twice, {} unchanged, {} rejected; {:.1f} MB sent".format(
+        target, summary.get("new", 0), summary.get("grew", 0), kept_twice,
+        summary.get("skipped", 0) + summary.get("same", 0), summary.get("rejected", 0),
+        summary.get("sent", 0) / 1e6))
+    return 0 if not summary.get("rejected") else 2
+
+
+def compare(rel: str, path: str, there_size: Optional[int], there_hash: Optional[str]) -> str:
+    """ok, behind (the copy is a true prefix: the session went on), missing, different."""
+    if there_size is None or there_hash is None:
+        return "missing"
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return "ok"  # the source is gone; the archive has what there was
+    if there_size > size:
+        return "different"
+    if sha256_of(path, there_size) != there_hash:
+        return "different"
+    return "ok" if there_size == size else "behind"
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    named = args.to or (os.environ.get("SESSION_ARCHIVE_TO") if args.remote else None)
+    target = named.replace(",", " ").split()[0] if named and named.strip() else None
+    have: Dict[str, Tuple[int, str]] = {}
+    if target:
+        try:
+            proc = subprocess.Popen(ssh_command(target, hashes=True),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        except OSError as error:
+            raise Setup("cannot start ssh: {}".format(error))
+        rows, refuse, answered = read_manifest(proc)
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait()
+        if not answered:
+            raise Setup("{} is not reachable; verify needs the server".format(target))
+        if refuse:
+            raise Setup("the server did not list its files ({}); run verify again".format(refuse))
+        have = {p: (r.get("s", 0), r.get("h", "")) for p, r in rows.items()}
+    else:
+        archive = archive_dir(args.archive)
+        require_archive(archive)
+        host_base = os.path.join(archive, host_name(args.host))
+        for rel, size in live_files(host_base):
+            have[rel] = (size, sha256_of(os.path.join(host_base, *rel.split("/"))))
+    counts = {"ok": 0, "behind": 0, "missing": 0, "different": 0}
+    sources = set()
+    for rel, path in everything():
+        sources.add(rel)
+        size, digest = have.get(rel, (None, None))
+        result = compare(rel, path, size, digest)
+        counts[result] += 1
+        if result in ("missing", "different") and counts[result] <= 20:
+            say("{}: {}".format(result, rel))
+    only_there = len(set(have) - sources)
+    say("verify: {ok} whole, {behind} behind (session went on), {missing} missing, "
+        "{different} different; ".format(**counts)
+        + "{} in the archive with no source left".format(only_there))
+    return 0 if not (counts["missing"] or counts["different"]) else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    archive = archive_dir(args.archive)
+    require_archive(archive)
+    usage = shutil.disk_usage(archive)
+    print("archive   {}".format(archive))
+    print("free      {:.1f} GB (floor {:.1f} GB)".format(
+        usage.free / GB, env_gb("SESSION_ARCHIVE_MIN_FREE_GB", 20) / GB))
+    cap = env_gb("SESSION_ARCHIVE_HOST_MAX_GB", 300)
+    for name in sorted(os.listdir(archive)):
+        base = os.path.join(archive, name)
+        if not os.path.isdir(base):
+            continue
+        files = list(live_files(base))
+        total = tree_bytes(base)
+        kept = sum(1 for _f, _d, names in os.walk(base) for n in names if SUPERSEDED in n)
+        print("{:<16} {:>7} files  {:>8.2f} GB  (cap {:.0f} GB)  {} kept twice".format(
+            name, len(files), total / GB, cap / GB, kept))
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    # Private from the first byte: every file is made 0600 and every folder
+    # 0700 by this mask, so nothing is ever readable by others, even for the
+    # length of a copy. It also means no chmod afterwards: on the servers'
+    # home a chmod of a folder from an NFSv3 host leaves an ACL that locks the
+    # owner out (homelab notes, 2026-10-04).
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(prog="session-archive",
+                                     description="Keep every Claude session whole, once, in one place.")
+    sub = parser.add_subparsers(dest="command")
+    one = sub.add_parser("init", help="make DIR the archive (the owner, once)")
+    one.add_argument("dir")
+    for name, text in (("sweep", "copy this machine's sessions into the local archive"),
+                       ("status", "files, bytes and free space")):
+        one = sub.add_parser(name, help=text)
+        one.add_argument("--archive")
+        one.add_argument("--host")
+    one = sub.add_parser("push", help="send what the server lacks, over ssh")
+    one.add_argument("--to")
+    one = sub.add_parser("verify", help="compare every source file with its archived copy")
+    one.add_argument("--archive")
+    one.add_argument("--host")
+    one.add_argument("--to")
+    one.add_argument("--remote", action="store_true", help="check against SESSION_ARCHIVE_TO")
+    one = sub.add_parser("serve", help="the receiving end of push; run by ssh")
+    one.add_argument("host")
+    one.add_argument("--archive")
+    one.add_argument("--hashes", action="store_true")
+    args = parser.parse_args(argv)
+    commands = {"init": cmd_init, "sweep": cmd_sweep, "push": cmd_push, "verify": cmd_verify,
+                "status": cmd_status, "serve": cmd_serve}
+    if args.command not in commands:
+        parser.print_help(sys.stderr)
+        return 2
+    try:
+        return commands[args.command](args)
+    except Refused as error:
+        say("REFUSED, nothing was deleted: {}".format(error))
+        return 3
+    except Setup as error:
+        say(str(error))
+        return 2
+    except OSError as error:
+        say("stopped: {}".format(error))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

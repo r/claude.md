@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""vault-spooler — drain the local vault queue to the vault's inbox when reachable.
+"""vault-spooler — drain the local vault queue to the personal agent's inbox when reachable.
 
 Companion to bin/vault-write. That tool enqueues notes into ~/.claude/vault-queue
 as plain files; this one PUTs them, in order, to a WebDAV endpoint scoped to the
-vault's Inbox/Unprocessed/ and nothing else. the vault agent normalizes them from there into
+vault's Inbox/Unprocessed/ and nothing else. the personal agent normalizes them from there into
 the typed folders, so she remains the sole writer of canonical vault files and no
 two-way merge ever has to exist.
 
@@ -66,8 +66,8 @@ from typing import Optional, Tuple
 QUEUE = Path(os.environ.get("VAULT_QUEUE_DIR") or (Path.home() / ".claude" / "vault-queue"))
 UPSTREAM = os.environ.get("VAULT_UPSTREAM", "").rstrip("/")
 # Local delivery. Set to the vault's Inbox/Unprocessed to skip HTTP entirely on a
-# host where the vault is a local directory. Empty = HTTP, which is the default and
-# the only option on a laptop. Opt-in on purpose: see local_put().
+# host where the vault is a local directory (host-b). Empty = HTTP, which is the
+# default and the only option on a laptop. Opt-in on purpose: see local_put().
 LOCAL_INBOX = os.environ.get("VAULT_LOCAL_INBOX", "")
 USER = os.environ.get("VAULT_USER", "")
 PASS = os.environ.get("VAULT_PASS", "")
@@ -109,12 +109,12 @@ def put(name: str, body: bytes) -> None:
     urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl_ctx())
 
 
-# The filename contract, duplicated from the reverse proxy on purpose — and this
+# The filename contract, duplicated from the nginx vhost on purpose — and this
 # duplication is the whole cost of the local path, so it is worth naming. When
-# delivery goes over HTTP, the proxy owns three rules: this regex, PUT-only, and a
+# delivery goes over HTTP, nginx owns three rules: this regex, PUT-only, and a
 # 10m body cap. Writing straight to the directory bypasses all three, so they are
 # re-enforced here. If the vhost's regex or cap ever changes, THIS MUST CHANGE
-# WITH IT.
+# WITH IT — see host-b-docker/workshop/nginx-vhosts.conf.staged.
 FNAME_RE = re.compile(r"^\d{20}-[0-9a-f]{12}\.md$")
 MAX_NOTE_BYTES = 10 * 1024 * 1024   # mirrors client_max_body_size 10m
 
@@ -122,17 +122,17 @@ MAX_NOTE_BYTES = 10 * 1024 * 1024   # mirrors client_max_body_size 10m
 def local_put(name: str, body: bytes) -> None:
     """Write the note straight into the vault inbox, skipping HTTP.
 
-    Only safe where the vault is a local directory. The containment the reverse
-    proxy and a container mount namespace provide for a REMOTE credential does not
+    Only safe where the vault is a local directory. The containment that nginx
+    and the container's mount namespace provide for a REMOTE credential does not
     apply here and is not needed: a local process that can write this directory
     could do anything else on the box anyway. What we do still owe is the three
-    rules the proxy enforced, because the vault agent's processor trusts them.
+    rules nginx enforced, because the personal agent's processor trusts them.
 
-    Atomicity matters more than it looks. That processor polls, its scan reads the
-    file, and its validate step parses frontmatter — a half-written file fails to
-    parse and gets quarantined for review with an alarm. So: write a temp, then
-    rename. The temp MUST NOT end in .md, because the scan skips non-.md files and
-    would otherwise pick the partial one up mid-write.
+    Atomicity matters more than it looks. Her processor polls, `scan` reads the
+    file, and `validate` parses frontmatter — a half-written file fails to parse
+    and gets quarantined to Review Queue with a Slack alarm. So: write a temp,
+    then rename. The temp MUST NOT end in .md, because `scan` skips non-.md
+    files and would otherwise pick the partial one up mid-write.
     """
     if not FNAME_RE.match(name):
         raise ValueError("refusing to write {!r}: violates the inbox filename contract".format(name))
@@ -144,7 +144,7 @@ def local_put(name: str, body: bytes) -> None:
     dest = (inbox / name).resolve()
     # Belt and braces: the regex already forbids a separator, but assert the
     # resolved parent anyway so no future loosening of the regex turns into a
-    # traversal. The proxy got this from the mount namespace; we have to check.
+    # traversal. nginx got this from the mount namespace; we have to check.
     if dest.parent != inbox:
         raise ValueError("refusing to write outside the inbox: {}".format(dest))
 

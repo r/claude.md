@@ -15,7 +15,7 @@
 set -u
 
 # Kill switch -- CLAUDE_HOOKS_OFF=<id>[,<id>...] or =all silences this hook.
-# Full rationale, and why guardrail.py has none, is in doc_drift.sh.
+# Full rationale, and why guardrail.py has none, is in session_start.sh.
 _hoff=",${CLAUDE_HOOKS_OFF:-},"; _hoff=${_hoff// /}
 case "$_hoff" in *,all,*|*,morph,*|*,morph_global_prompt,*) exit 0 ;; esac
 

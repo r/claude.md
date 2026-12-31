@@ -77,3 +77,4 @@ Exact commands and anything older than your Loki retention live only in the loca
 session transcripts (`~/.claude/projects/**/*.jsonl`). Each `tool_decision` and
 `tool_result` event carries a `tool_use_id`, and the same id appears on the matching
 `tool_use` block in the transcript, so the two join exactly.
+

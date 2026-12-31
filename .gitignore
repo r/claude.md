@@ -19,7 +19,6 @@
 !/settings.json
 !/otel.env.example
 !/bootstrap.profile.example
-!/rules/
 !/commands/
 !/agents/
 !/hooks/
@@ -58,8 +57,3 @@ __pycache__/
 history.jsonl
 sessions/
 projects/
-
-# Your personalized copies of the templates (keep YOUR versions private if you like).
-# Delete these two lines if you want to version your own voice.md / infra.md here.
-rules/voice.md
-rules/infra.md

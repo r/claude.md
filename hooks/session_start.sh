@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SessionStart hook — inject host/git/docker context so Claude always knows
-# which machine it's on. Handy the moment you work across more than one box
-# (SSH, servers, a homelab). Read-only; always exits 0.
+# which machine it's on (multi-host environment). Read-only; always exits 0.
 set +e
 
-# Kill switch -- CLAUDE_HOOKS_OFF=<id>[,<id>...] or =all silences this hook.
-# Full rationale, and why guardrail.py has none, is in doc_drift.sh.
+# Kill switch. CLAUDE_HOOKS_OFF=<id>[,<id>...] (or =all) silences this hook for
+# the session -- for when the hook itself is the thing you are debugging. Ids are
+# the filename without extension, '-' written as '_'. Pure bash, no subprocess,
+# no file to be missing: an absent switch leaves the hook ON, which is the only
+# safe direction for a kill switch. guardrail.py deliberately has none.
+# (The other hooks point here for this note.)
 _hoff=",${CLAUDE_HOOKS_OFF:-},"; _hoff=${_hoff// /}
 case "$_hoff" in *,all,*|*,session_start,*) exit 0 ;; esac
 
@@ -15,7 +18,7 @@ case "$_hoff" in *,all,*|*,session_start,*) exit 0 ;; esac
 export GIT_OPTIONAL_LOCKS=0
 
 host=$(hostname 2>/dev/null || echo unknown)
-ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(10|192\.168|172\.)' | head -4 | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+ips=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^(10|192\.168)\.' | head -4 | tr '\n' ',' | sed 's/,$//; s/,/, /g')
 cwd=$(pwd)
 
 git_line=""
@@ -25,12 +28,42 @@ if br=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null); then
 fi
 
 docker_line=""
-if command -v docker >/dev/null 2>&1; then
-  n=$(timeout 3 docker ps -q 2>/dev/null | wc -l | tr -d ' ')
+# Bounded or not at all: a stuck docker daemon must not stall every session start.
+bound=""
+if command -v timeout >/dev/null 2>&1; then bound="timeout"
+elif command -v gtimeout >/dev/null 2>&1; then bound="gtimeout"; fi
+if [ -n "$bound" ] && command -v docker >/dev/null 2>&1; then
+  n=$("$bound" 3 docker ps -q 2>/dev/null | wc -l | tr -d ' ')
   [ -n "$n" ] && [ "$n" != "0" ] && docker_line=" · docker: ${n} containers up"
 fi
 
-ctx="Host context: you are on ${host} (${ips}) in ${cwd}${git_line}${docker_line}. If this is a multi-host setup, confirm this is the intended machine before any host-mutating command."
+# Which skill this session needs first is decided here, by where it runs, and not
+# left to the model's reading of a description: a skill that is not named in the
+# prompt is loaded far less often than one a hook names. On a homelab host, or in
+# an infra directory, that skill is `homelab`. The file path is given too, so a
+# plain Read works where the Skill tool is not offered.
+infra=""
+case "$host" in host-*|nas*|rpi-*|workstation*) infra=1 ;; esac
+case "$cwd" in "$HOME"/infra|"$HOME"/infra/*) infra=1 ;; esac
+if [ -n "$infra" ]; then
+  ctx="Host context: you are on ${host} (${ips}) in ${cwd}${git_line}${docker_line}. This is a multi-host homelab. Load the \`homelab\` skill (~/.claude/skills/homelab/SKILL.md) before any ssh, Docker, storage or DNS step, and the \`networking\` skill before a firewall, VLAN or DNS-record change. Before any host-mutating command, confirm this is the intended machine. A hands-off session prepares an infra change and queues the applying step; it does not apply it."
+else
+  ctx="Host context: you are on ${host} (${ips}) in ${cwd}${git_line}${docker_line}. Before any host-mutating command, confirm this is the intended machine. Work on the homelab hosts (ssh, Docker, DNS, storage) starts with the \`homelab\` skill (~/.claude/skills/homelab/SKILL.md)."
+fi
+
+# Inside a corral sandbox the homelab protocol is not the relevant frame: the
+# agent cannot mutate a host, and what it needs is to know the walls and ask for
+# what the project needs ONCE, up front, rather than meet them one refusal at a
+# time (corral's ADR 0001, "What a contained agent is told, and when", and its
+# docs/agent-guide.md).
+if [ -n "${ZNUC_CONTAINED:-}" ]; then
+  proj="${ZNUC_CONTAINED_PROJECT:-$cwd}"
+  if [ "$ZNUC_CONTAINED" = no-agent ]; then
+    ctx="Host context: contained session (corral) on ${host}, guest tier, in ${proj##*/}${git_line}. No gateway: no push, no ssh, no actions."
+  else
+    ctx="Host context: contained session (corral) on ${host}, project ${proj##*/}${git_line}. The project is your only writable tree; git push/fetch, ssh, Apple signing and anything needing a secret go through a gateway outside, and secrets never come in. Before your first task here, run \`corral grants\` (what this session may do, and which changes count at once) and load the \`containment\` skill (~/.claude/skills/containment/SKILL.md), section \"First session in a project\". If the work will need anything not granted, ask for all of it at once with \`corral request KEY=VALUE\` and ONE short message to the owner — never discover walls one refusal at a time, never route around one. Something only the owner can run outside (a container restart, a merge, an install) is \`corral request --run 'CMD' --why ...\` (add --wait to block for the answer), never a chat message asking for a second terminal."
+  fi
+fi
 
 # Assemble morph traces for sessions that died before their Stop hook ran.
 # Detached and fully backgrounded: starting a session must never wait on morph,

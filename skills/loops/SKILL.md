@@ -1,8 +1,29 @@
-# Loop engineering — running an agent in a keep-or-rollback loop
+---
+name: loops
+description: How to run an agent in a keep-or-rollback loop. Load BEFORE any recurring or autonomous iteration: /loop, /goal, "autopilot", an iterating Workflow, a cron or scheduled agent, "keep trying until it is better", a benchmark or optimization run, or any long walk-away run. Also holds the LEDGER.md entry format. It says where each kind of work sits on the autonomy slider and what a loop must have before it starts.
+---
 
-Load this before any **recurring or autonomous iteration**: `/loop`, `/improve-loop`, a
-`Workflow` that iterates to a target, a cron/`schedule` agent, or any "keep trying until it's
-better" task. This is the doctrine; `/improve-loop` is the executable version of it.
+# Loop engineering: running an agent in a keep-or-rollback loop
+
+## First
+
+- **No checker, no loop.** Name the checker and its counter-metric before the first iteration.
+- A clean tree on a dedicated branch. Keep is a commit; reject is `git reset --hard`. Never `main`.
+- **Infra, deploys, anything outward-facing or paid never loop.** They go through `/safe-change`,
+  one reviewed step at a time. The gate is in `CLAUDE.md`.
+- A stop condition that is not the wall clock: budget, three rounds with no gain, or a cap.
+- Every attempt goes into `LEDGER.md`. Never weaken the checker to get a pass.
+- **Rulings, not stalls.** A running plan does not wait on a person for a judgment call. Decide,
+  and write one line in the run file: `Ruling: <decision> — <why> — <what it costs if wrong>`.
+- **Four things stop a branch, and only these:** a step that cannot be undone, a security-sensitive
+  action, a side effect outside the worktree, and a plan where every path forward is a guess. The
+  first three are gates in `CLAUDE.md`: queue the step and go on with the rest. The fourth: write
+  what is unknown, park that branch, go on with the rest.
+- **After a compaction, trust the run file and `git log` over your own memory.** The run file names
+  its plan on line one; a file for another plan is not yours.
+- **A fix loop has five rounds at most.** Rounds four and five get a fresh worker. Then park the
+  item with a ruling: never a silent discard.
+- The closing summary lists `Rulings I made` and `Deferred`.
 
 The frame (Karpathy's *Software 3.0* / autoresearch): the unit of work is the **task**, not the
 prompt. You design a *loop* — propose → run → measure → keep-or-rollback → log → repeat — and you
@@ -66,14 +87,17 @@ repeat until stop:
 ## The autonomy slider — where each kind of work sits
 
 - **Software with a real gate + git** → hottest safe setting. Autonomous propose/keep/rollback is
-  fine because rollback is `git reset` and the gate catches regressions. This is the `/improve-loop`
+  fine because rollback is `git reset` and the gate catches regressions. This is the improve-loop
   zone.
 - **Docs / research / content** → warm. Loop to gather or draft, but a human reads before anything
   ships outward.
-- **A declared pre-release cloud project** (`.claude/stage.json`, see `prerelease.md`) → the
+- **A declared pre-release cloud project** (`.claude/stage.json`, see the `prerelease` skill) → the
   software setting, not the infra one. Nobody's using it, `terraform apply` back is the rollback, so
   a real checker (plan diff, smoke test, health check) earns a hot loop. Money, shared blast radius,
   and unbacked deletion still queue. Declared only — never inferred to unblock a loop.
+- **A worker nobody watches** (an SDK or `claude -p` run in a pipeline) → give it the harness's
+  own switch, `permissions.denyInsteadOfPrompting` (2.1.319): what would have prompted is refused
+  at once, and the question tool is gone. A worker that asks waits for an answer nobody gives.
 - **Infra, firewall, DNS, storage, deploys, anything outward-facing or paid** → **coldest. Never
   autonomously looped.** Rollback isn't `git reset`, the "checker" is production, and a bad step can
   fill a disk or flip behavior. These go through `/safe-change` (observe-first, timestamped backup,
@@ -88,10 +112,14 @@ approvals queue rather than blocking (see **Auto mode** in `CLAUDE.md`). Never l
 run of a new spec go fully autonomous — the propose-and-confirm happens once, interactively, before
 it's ever scheduled.
 
-**`/autopilot` is that handshake, given up front.** When I hand a session over with `/autopilot`
+**A goal is that handshake, given up front.** When I hand a session over with `/goal <condition>`
 (or say "autopilot"), the instruction *is* the go-ahead: skip propose-and-confirm and run at the
 slider position the work allows, never hotter. It does not move infra off `/safe-change`, and a
 refusal from the classifier, the guardrail or a sandbox is logged and queued, never retried.
+`/goal` is Claude Code's own: after each turn a small model reads the condition and the conversation,
+runs nothing, and the session goes on until it says "met" or "impossible". So a condition must be
+provable from what the session prints, and it carries its own cap ("…, or stop after 30 turns"); a
+goal with no cap and no checker is the unattended loop this file warns about.
 
 ## Non-negotiables carried in from the global rules
 

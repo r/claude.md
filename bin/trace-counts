@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""trace-counts: weekly counts from the session transcripts on this machine.
+
+The free half of the quality measure (the owner, 2026-12-31): are runs getting
+longer, are there fewer asks, and is the work still good? It reads the
+transcripts Claude Code already keeps, counts, and prints one row per week.
+No text leaves: only counts, skill names and week labels. It changes nothing.
+
+    trace-counts                 # the last 8 weeks, as a table
+    trace-counts --weeks 26
+    trace-counts --json
+    trace-counts --root DIR      # repeatable; default ~/.claude/projects and ~/.rota/profiles/*/projects
+
+What each column counts, for sessions a person typed into (the CLI), unless said:
+
+  prompts     prompts a person typed
+  calls/p50   tool calls between one typed prompt and the next: the median
+  calls/p90   the same, 90th percentile: how long a run goes before he is needed
+  run-max     the longest such stretch, in minutes of wall clock
+  asks        AskUserQuestion calls
+  prompted    tool calls a person had to approve at a prompt
+  refused     tool calls refused by the guardrail, the classifier or a rule (every entrypoint)
+  redo        typed prompts that read as a correction ("no", "still broken", "undo", "try again")
+  reverts     git revert, reset --hard, checkout -- and restore commands (every entrypoint)
+  reviews     /code-review, /security-review and reviewer agents started
+  findings    findings those reviews reported through ReportFindings
+  notchk      replies that end with a "Not checked:" line (the done gate's footer)
+  compact     compactions
+
+Read them as trends over weeks, never as scores. "redo" is a word match: it misses a polite
+correction and counts a "no" that answers a question. A week's row moves with how much he worked.
+
+Python 3.8+, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+
+REDO = re.compile(
+    r"^\s*(no[,.! ]|nope|wrong|undo\b|revert\b)|"
+    r"\b(that'?s not|not what i|still (broken|failing|wrong|not|doesn'?t)|did ?n'?t work|does ?n'?t work|"
+    r"try again|do it again|redo|you (broke|missed|forgot|ignored)|i (said|told you|asked)|why did you)\b",
+    re.I)
+REVERT = re.compile(r"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:revert\b|reset\s+--hard|checkout\s+(?:\S+\s+)?--\s|restore\s)")
+REVIEW_SKILLS = ("code-review", "security-review")
+COLUMNS = ("prompts", "calls/p50", "calls/p90", "run-max", "asks", "prompted", "refused", "redo",
+           "reverts", "reviews", "findings", "notchk", "compact")
+
+
+def find_roots(given: List[str]) -> List[str]:
+    home = os.path.expanduser("~")
+    cands = list(given) or [os.path.join(home, ".claude", "projects")] + sorted(
+        glob.glob(os.path.join(home, ".rota", "profiles", "*", "projects")))
+    out, seen = [], set()
+    for p in cands:
+        rp = os.path.realpath(p)
+        if os.path.isdir(rp) and rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def week_of(ts: str) -> Optional[str]:
+    try:
+        d = datetime.strptime(ts[:10], "%Y-%m-%d")
+    except (ValueError, TypeError):
+        return None
+    year, week, _ = d.isocalendar()
+    return "%d-W%02d" % (year, week)
+
+
+def text_of(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def minutes(a: str, b: str) -> float:
+    try:
+        x = datetime.strptime(a[:19], "%Y-%m-%dT%H:%M:%S")
+        y = datetime.strptime(b[:19], "%Y-%m-%dT%H:%M:%S")
+    except (ValueError, TypeError):
+        return 0.0
+    return max(0.0, (y - x).total_seconds() / 60.0)
+
+
+def pct(xs: List[int], q: float) -> int:
+    if not xs:
+        return 0
+    s = sorted(xs)
+    return s[min(len(s) - 1, int(q * len(s)))]
+
+
+class Week:
+    def __init__(self) -> None:
+        self.n: Dict[str, int] = collections.Counter()
+        self.stretch_calls: List[int] = []
+        self.stretch_minutes: List[float] = []
+        self.skills: Dict[str, int] = collections.Counter()
+        self.sessions: set = set()
+
+    def row(self) -> Dict[str, object]:
+        return collections.OrderedDict([
+            ("prompts", self.n["prompts"]),
+            ("calls/p50", pct(self.stretch_calls, 0.5)), ("calls/p90", pct(self.stretch_calls, 0.9)),
+            ("run-max", int(max(self.stretch_minutes or [0]))),
+            ("asks", self.n["asks"]), ("prompted", self.n["prompted"]), ("refused", self.n["refused"]),
+            ("redo", self.n["redo"]), ("reverts", self.n["reverts"]), ("reviews", self.n["reviews"]),
+            ("findings", self.n["findings"]), ("notchk", self.n["notchk"]), ("compact", self.n["compact"]),
+            ("sessions", len(self.sessions)), ("skills", dict(sorted(self.skills.items()))),
+        ])
+
+
+def process(path: str, weeks: Dict[str, Week], seen: set, since: str, stretches: Dict[str, List[object]]) -> None:
+    """Count one transcript file. A resumed session's file repeats the records of the file before
+    it: each record counts once (by uuid). A stretch (one typed prompt and the calls after it) is
+    kept under its prompt's uuid, and the longest copy of it wins, so the order of files is free."""
+    rel = path.split("/projects/", 1)[-1]
+    sub_file = rel.count("/") > 1
+    stretch: Optional[List[object]] = None  # [week, start ts, last ts, calls, the prompt's uuid]
+
+    def close() -> None:
+        if stretch is None:
+            return
+        old = stretches.get(str(stretch[4]))
+        if old is None or int(stretch[3]) >= int(old[3]):
+            stretches[str(stretch[4])] = list(stretch)
+
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            ts = d.get("timestamp") or ""
+            if ts and ts < since:
+                continue
+            u = d.get("uuid")
+            again = bool(u) and u in seen   # seen in another file: it moves the stretch, it counts nothing
+            if u:
+                seen.add(u)
+            wk = week_of(ts)
+            if wk is None:
+                continue
+            w = Week() if again else weeks.setdefault(wk, Week())
+            t = d.get("type")
+            side = bool(d.get("isSidechain")) or sub_file
+            cli = str(d.get("entrypoint") or "") == "cli"
+            if t == "system" and d.get("subtype") == "compact_boundary":
+                w.n["compact"] += 1
+                continue
+            msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+            content = msg.get("content")
+            if t == "assistant" and isinstance(content, list):
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and re.search(r"^\s*Not checked:", b.get("text") or "", re.M):
+                        w.n["notchk"] += 1
+                    if b.get("type") != "tool_use":
+                        continue
+                    name, inp = str(b.get("name")), b.get("input") if isinstance(b.get("input"), dict) else {}
+                    if stretch is not None and not side:
+                        stretch[3] = int(stretch[3]) + 1
+                    if name == "Bash" and REVERT.search(str(inp.get("command") or "")):
+                        w.n["reverts"] += 1
+                    elif name == "AskUserQuestion" and cli and not side:
+                        w.n["asks"] += 1
+                    elif name == "Skill":
+                        skill = str(inp.get("skill") or "?")[:40]
+                        w.skills[skill] += 1
+                        if skill in REVIEW_SKILLS:
+                            w.n["reviews"] += 1
+                    elif name in ("Agent", "Task") and "review" in str(inp.get("subagent_type") or "").lower():
+                        w.n["reviews"] += 1
+                    elif name == "ReportFindings" and isinstance(inp.get("findings"), list):
+                        w.n["findings"] += len(inp["findings"])
+                if stretch is not None and not side and ts:
+                    stretch[2] = ts
+                continue
+            if t != "user":
+                continue
+            results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(content, list) else []
+            if results:
+                pd = d.get("permissionDecision")
+                if isinstance(pd, dict):
+                    source, decision = str(pd.get("source")), str(pd.get("decision"))
+                    if source.startswith("user") and cli:
+                        w.n["prompted"] += 1
+                    elif decision in ("reject", "deny", "denied", "block"):  # the transcript's word is "reject"
+                        w.n["refused"] += 1
+                continue
+            txt = text_of(content)
+            if not txt.strip() or side or not cli or d.get("isMeta") or d.get("isCompactSummary"):
+                continue
+            origin = d.get("origin") if isinstance(d.get("origin"), dict) else {}
+            if (origin.get("kind") not in (None, "human")) or d.get("promptSource") in ("system", "sdk"):
+                continue
+            body = re.sub(r"<system-reminder>.*?</system-reminder>", "", txt, flags=re.S).strip()
+            if not body or "[Request interrupted by user" in body or (body.startswith("<") and not body.startswith("<pasted")):
+                continue
+            close()
+            stretch = [wk, ts, ts, 0, u or ts]
+            w.n["prompts"] += 1
+            w.sessions.add(d.get("sessionId") or path)
+            if REDO.search(body[:400]):
+                w.n["redo"] += 1
+    close()
+
+
+def collect(roots: List[str], n_weeks: int, now: Optional[datetime] = None) -> "collections.OrderedDict[str, Dict[str, object]]":
+    now = now or datetime.now()
+    start = now - timedelta(weeks=n_weeks)
+    since = start.strftime("%Y-%m-%dT%H:%M:%S")
+    weeks: Dict[str, Week] = {}
+    seen: set = set()
+    stretches: Dict[str, List[object]] = {}
+    for root in find_roots(roots):
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                if not name.endswith(".jsonl"):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    if os.path.getmtime(path) < start.timestamp():
+                        continue
+                    process(path, weeks, seen, since, stretches)
+                except OSError:
+                    continue
+    for wk, start, last, calls, _prompt in stretches.values():
+        if wk in weeks:
+            weeks[str(wk)].stretch_calls.append(int(calls))  # type: ignore[call-overload]
+            weeks[str(wk)].stretch_minutes.append(minutes(str(start), str(last)))
+    keep = sorted(weeks)[-n_weeks:]
+    return collections.OrderedDict((k, weeks[k].row()) for k in keep)
+
+
+def table(rows: "Dict[str, Dict[str, object]]") -> str:
+    lines = ["week      " + " ".join("%9s" % c for c in COLUMNS)]
+    for week, row in rows.items():
+        lines.append("%-9s " % week + " ".join("%9s" % row[c] for c in COLUMNS))
+    if not rows:
+        lines.append("(no transcripts in this period)")
+    return "\n".join(lines)
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="trace-counts", description=__doc__.split("\n")[0])
+    ap.add_argument("--weeks", type=int, default=8)
+    ap.add_argument("--root", action="append", default=[])
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    rows = collect(args.root, max(1, args.weeks))
+    if args.json:
+        json.dump(rows, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+    else:
+        print(table(rows))
+        skills: Dict[str, int] = collections.Counter()
+        for row in rows.values():
+            for name, n in row["skills"].items():  # type: ignore[union-attr]
+                skills[name] += n
+        if skills:
+            print("skills loaded in the period: " + ", ".join("%s %d" % kv for kv in sorted(skills.items(), key=lambda kv: -kv[1])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

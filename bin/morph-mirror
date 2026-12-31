@@ -10,8 +10,8 @@
 #     happened; a morph problem must not undo or block that. Worst case: a
 #     warning on stderr and exit 0.
 #   * If .morph/ exists but the `morph` binary is missing (a machine where morph
-#     isn't installed yet), say so loudly with an install nudge and exit 0.
-#     That warning IS the "get morph installed" signal.
+#     isn't installed yet — e.g. host-b today), say so loudly with an install
+#     nudge and exit 0. That warning IS the "get morph installed" signal.
 #
 # Usage:  morph-mirror "<the same commit message you passed to git commit>"
 set -u
@@ -33,9 +33,8 @@ host=$(hostname 2>/dev/null || echo this-host)
 name=$(basename "$root")
 
 # Resolve the morph binary: PATH first, then a project-local install at
-# <repo>/.tools/bin/morph (how morph gets installed on a host where the
-# released binaries don't run — an older glibc, say — and it has to be built
-# from source into the project instead).
+# <repo>/.tools/bin/morph (how morph is installed on hosts where the release
+# binaries don't run, e.g. tally on host-b).
 morph_bin=$(command -v morph 2>/dev/null || true)
 if [ -z "$morph_bin" ] && [ -x "$root/.tools/bin/morph" ]; then
   morph_bin="$root/.tools/bin/morph"
@@ -53,8 +52,8 @@ fi
 # git hook that mirrors every git commit automatically (morph_origin=git-hook).
 # If that hook is present, the mirror already happened by the time we run —
 # a second explicit `morph commit` would double-commit. Skip quietly.
-# (Assumes the hook can actually find morph — with a project-local install the
-# hook has to be patched to extend PATH, or it silently mirrors nothing.)
+# (Assumes the hook can actually find morph — for a project-local install the
+# hook must be patched to extend PATH, as tally's is.)
 hookfile=$(git rev-parse --git-path hooks/post-commit 2>/dev/null)
 if [ -n "$hookfile" ] && grep -qs "morph hook" "$hookfile"; then
   exit 0

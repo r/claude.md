@@ -1,13 +1,11 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "crossSessionInbound": "hold",
-  "theme": "dark",
   "env": {
     "BASH_DEFAULT_TIMEOUT_MS": "300000",
     "BASH_MAX_TIMEOUT_MS": "900000"
   },
   "permissions": {
-    "defaultMode": "auto",
     "allow": [
       "Bash(git status:*)",
       "Bash(git log:*)",
@@ -25,6 +23,7 @@
       "Bash(git commit:*)",
       "Bash(git switch:*)",
       "Bash(git fetch:*)",
+      "Bash(git push:*)",
       "Bash(ls:*)",
       "Bash(cat:*)",
       "Bash(head:*)",
@@ -77,17 +76,17 @@
       "Bash(ruff:*)",
       "Bash(mypy:*)",
       "Bash(pytest:*)"
-    ]
-  },
-  "statusLine": {
-    "type": "command",
-    "command": "$HOME/.claude/hooks/statusline.sh"
+    ],
+    "defaultMode": "auto"
   },
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/session_start.sh" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/session_start.sh"
+          }
         ]
       }
     ],
@@ -95,7 +94,12 @@
       {
         "matcher": "Bash|Write|Edit|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/guardrail.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/guardrail.py",
+            "timeout": 20,
+            "onFailure": "block"
+          }
         ]
       }
     ],
@@ -103,56 +107,92 @@
       {
         "matcher": "Write|Edit|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/py_autoformat.sh" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/py_autoformat.sh"
+          }
         ]
       },
       {
         "matcher": "Bash|Write|Edit|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/checkpoint.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/checkpoint.py"
+          }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/checkpoint.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/checkpoint.py"
+          }
         ]
       },
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/doc_drift.sh" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/morph-global-stop.sh"
+          }
         ]
       },
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/morph-global-stop.sh" }
-        ]
-      },
-      {
-        "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/vault_curator.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/vault_curator.py"
+          }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/morph-global-prompt.sh" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/morph-global-prompt.sh"
+          }
         ]
       },
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/checkpoint.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/checkpoint.py"
+          }
         ]
       }
     ],
     "PermissionDenied": [
       {
         "hooks": [
-          { "type": "command", "command": "$HOME/.claude/hooks/denial_log.py" }
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/denial_log.py"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.claude/hooks/away.py",
+            "timeout": 10
+          }
         ]
       }
     ]
-  }
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "$HOME/.claude/hooks/statusline.sh"
+  },
+  "theme": "auto",
+  "cleanupPeriodDays": 3650
 }

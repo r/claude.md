@@ -61,7 +61,7 @@ def _git_env() -> Dict[str, str]:
     `git status` looks read-only but rewrites the index to cache refreshed stat
     info, holding .git/index.lock while it does. These calls run under a 3s
     timeout, and subprocess's timeout path SIGKILLs the child — which would
-    orphan a zero-byte lock in your repo and wedge every later git command.
+    orphan a zero-byte lock in the owner's repo and wedge every later git command.
     GIT_OPTIONAL_LOCKS=0 makes git skip the optional refresh entirely (git(1)).
     """
     env = dict(os.environ)
@@ -109,7 +109,7 @@ def _detail_for(event: str, payload: Dict[str, Any]) -> str:
 
 
 def _prune(now: float) -> None:
-    """Bound the directory. Nothing here may fill a disk if you forget about it."""
+    """Bound the directory. Nothing here may fill a disk if the owner forgets about it."""
     cutoff = now - PRUNE_AFTER_DAYS * 86400
     try:
         for entry in ROOT.iterdir():
@@ -124,7 +124,7 @@ def _prune(now: float) -> None:
 
 
 def main() -> None:
-    # Kill switch -- see the note in doc_drift.sh. An unset or unparseable
+    # Kill switch -- see the note in session_start.sh. An unset or unparseable
     # CLAUDE_HOOKS_OFF leaves the hook ON; only an exact id match turns it off.
     _hoff = "," + os.environ.get("CLAUDE_HOOKS_OFF", "").replace(" ", "") + ","
     if ",all," in _hoff or ",checkpoint," in _hoff:
@@ -197,6 +197,9 @@ def main() -> None:
         "transcriptPath": transcript,
         "transcriptOffset": offset,
         "lastEvent": event,
+        # When the person last sent a prompt. hooks/away.py reads it to tell a
+        # request nobody is there to answer from one somebody is.
+        "lastPromptAt": now_iso if event == "UserPromptSubmit" else prior.get("lastPromptAt"),
         "turns": int(prior.get("turns") or 0) + (1 if event == "UserPromptSubmit" else 0),
         "createdAt": prior.get("createdAt") or now_iso,
         "updatedAt": now_iso,

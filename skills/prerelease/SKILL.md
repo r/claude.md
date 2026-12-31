@@ -1,20 +1,26 @@
-# Pre-release mode — live infra mutation when nobody's using it
+---
+name: prerelease
+description: The declared exception that lets a session change cloud infrastructure without asking, for a project nobody uses yet. Load BEFORE mutating cloud infra for a project the owner is building (AWS, Terraform, CDK, Pulumi, a managed database, a deploy target) and whenever a .claude/stage.json is present or would help. It says how pre-release is declared, what it unlocks, what stays gated regardless, and when it ends. Never for the homelab.
+---
 
-Load this when a task wants to **mutate cloud infrastructure for a project I'm building** (AWS,
-Terraform/CDK/Pulumi, a managed DB, a deploy target) and the default gates in `CLAUDE.md` are about
-to stop the work. It's a scoped, declared exception to those gates — not a general softening.
+# Pre-release mode: live infra mutation when nobody is using it
 
-The reason it exists: the "Never do these" list is calibrated for **changes people feel**. A stack
-nobody has ever used has no one to disturb, and stopping to ask about it — especially in auto mode —
-is pure friction protecting nothing. So the gate stops asking *"is this hard to reverse?"* and starts
-asking the question that actually matters:
+## First
+
+- Pre-release is **declared** in the project's `.claude/stage.json`, **never inferred**. A
+  dev-looking name is not a declaration.
+- No file and nobody to ask: it is **not** pre-release. Queue the step and carry on.
+- Past `expires`, or with no `expires`: not pre-release.
+- **Still gated, always:** money past the declared ceiling, anything outside the project's own
+  account or stack, deleting data with no snapshot, secrets. The gate is in `CLAUDE.md`.
+- The homelab is never pre-release.
+
+The reason it exists: the "Never without my explicit ok" list is calibrated for **changes people
+feel**. A stack nobody has ever used has no one to disturb, and stopping to ask about it is
+friction protecting nothing. So the question becomes:
 
 > **Who feels it if this goes wrong right now?**
 > Nobody → go to town. Somebody, or you can't tell → the normal gates apply, unchanged.
-
-This is a **cloud-project rule only.** Self-hosted / homelab infra is never pre-release: real people
-depend on it, rollback there isn't `terraform destroy`, and it stays on `/safe-change`. See
-`infra.md`.
 
 ## Declaring it
 
@@ -63,7 +69,7 @@ Inside a declared project's own scope, on the resources it owns:
 - Iterate hot in auto mode: apply, observe, roll forward. No approvals-queue detour.
 - Skip the observe-only staging step for behavior changes. Nobody's behavior is being changed.
 
-Autonomy slider (`loops.md`): a declared pre-release cloud project moves from **coldest** up to the
+Autonomy slider (the `loops` skill): a declared pre-release cloud project moves from **coldest** up to the
 **software-with-a-real-gate** setting — as long as its checker is real (a plan diff read, a smoke
 test, a health check), the loop's rollback is `terraform apply` back, and it stays on a branch.
 No checker, no loop, still.
@@ -82,7 +88,7 @@ Pre-release lifts the "who does this disturb" gate. It does not lift these:
 - **Unbacked data deletion.** Deleting or overwriting state with no snapshot. Snapshots are cheap and
   this is the one mistake pre-release doesn't excuse — "it was only test data" is what people say
   right before discovering it wasn't.
-- **Secrets and credentials.** Unchanged in every mode. See `security.md`.
+- **Secrets and credentials.** Unchanged in every mode. See `CLAUDE.md`, "Secrets and trust".
 
 These three go to the approvals queue in auto mode exactly as they do today.
 

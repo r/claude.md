@@ -1,0 +1,51 @@
+# systemd USER service: one sweep of this home's Claude sessions into the archive.
+# Started by session-archive.timer, never enabled by itself.
+#
+# What it does: bin/session-archive sweep. It copies new session files, extends
+# the ones that grew, and never removes or overwrites anything in the archive.
+# It reads no transcript and needs no network.
+#
+# What it can do if forgotten: fill nothing. It refuses to write when the
+# archive's filesystem has under SESSION_ARCHIVE_MIN_FREE_GB free, or when this
+# home's tree is over SESSION_ARCHIVE_HOST_MAX_GB, and it deletes nothing.
+#
+# Install (the owner, once, on one host of the shared home):
+#   ~/.claude/bin/session-archive init ~/claude-archive
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/.claude/bin/session-archive.service ~/.claude/bin/session-archive.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now session-archive.timer
+#   loginctl enable-linger "$USER"      # so it runs when nobody is logged in
+#
+# ~/.config IS ON THE SHARED NETWORK HOME, so enabling the timer enables it on
+# every host that mounts this home (see vault-spooler.service for the long
+# version). Here that is harmless by construction, and still worth knowing:
+#   - every host must archive under ONE name, because they share one set of
+#     session files. That is SESSION_ARCHIVE_HOST=nucs below. Two names would
+#     store everything twice.
+#   - two sweeps at once do not collide: the second finds the lock and exits 0.
+# Pin it to one host with a drop-in, as the other units here do, and pin the
+# timer the same way: an unpinned timer fires on every host and logs one
+# "skipped" line each time.
+#   for unit in session-archive.service session-archive.timer; do
+#     mkdir -p ~/.config/systemd/user/$unit.d
+#     printf '[Unit]\nConditionHost=%s\n' "$(hostname -s)" \
+#       > ~/.config/systemd/user/$unit.d/10-pin-to-host.conf
+#   done
+# Run `init` and the install from host-b. From host-a (NFSv3) a chmod of a folder
+# on this home leaves an ACL that locks the owner out.
+#
+# Health:    ~/.claude/bin/session-archive status
+# Check:     SESSION_ARCHIVE_HOST=nucs ~/.claude/bin/session-archive verify
+# Rollback:  systemctl --user disable --now session-archive.timer
+#            systemctl --user stop session-archive.service
+#            (the archive stays; nothing else changed)
+[Unit]
+Description=Archive Claude session transcripts (copy, never delete)
+
+[Service]
+Type=oneshot
+Environment=SESSION_ARCHIVE_DIR=%h/claude-archive
+Environment=SESSION_ARCHIVE_HOST=nucs
+ExecStart=/usr/bin/env python3 %h/.claude/bin/session-archive sweep
+Nice=10

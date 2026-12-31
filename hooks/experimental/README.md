@@ -27,7 +27,7 @@ per the working agreement no behavior flip lands unattended.
 3. Note the **shape caveat**: the cached body is prompt-shaped (a prior read against a prior prompt);
    the hit message says so. Fine for stable reference docs, less so for prompt-specific extraction.
 
-To wire (once validated), add to `settings.json` `hooks`:
+To wire (once validated), add to `settings.base.json` `hooks`:
 ```json
 "PreToolUse":  [{ "matcher": "WebFetch", "hooks": [{ "type": "command", "command": "…/experimental/webfetch-revalidate-pre.sh" }] }],
 "PostToolUse": [{ "matcher": "WebFetch", "hooks": [{ "type": "command", "command": "…/experimental/webfetch-revalidate-post.sh" }] }]

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd USER agent: this Mac sends its Claude sessions to the archive server.
+  The macOS counterpart of session-archive.service. STAGED, NOT INSTALLED.
+
+  What it does: bin/session-archive push, every 15 minutes and once at load. It
+  asks the server what it has, sends what is missing, and extends what grew. The
+  transcript folder is the queue: off the network it sends nothing and loses
+  nothing, and the next run catches up. It never deletes or changes a local file.
+
+  It runs here, outside any Claude session, because a contained session has no
+  network. It uses its own ssh key, which the server limits to one command.
+
+  ITS SSH NEVER SHARES A CONNECTION WITH YOURS (ControlMaster=no,
+  ControlPath=none below). An ssh config that keeps one connection to the
+  server open and reuses it would otherwise mix the two: the job would ride
+  your full-rights connection, or you would ride its limited one and get the
+  receiver in place of a shell. No ConnectTimeout is set here either: the
+  config's own value for the server stands.
+
+  Install (the owner):
+    1. a key for this job only, no passphrase, so launchd can use it:
+         ssh-keygen -t ed25519 -N "" -C session-archive -f ~/.ssh/session-archive
+    2. on the server, ONE line in ~/.ssh/authorized_keys (replace THISMAC and the key):
+         command="$HOME/.claude/bin/session-archive serve THISMAC",restrict ssh-ed25519 AAAA... session-archive
+       That key can add files to THISMAC's folder in the archive. It cannot run
+       anything else, open a shell, forward a port, or delete or overwrite a file.
+    3. sed "s|__HOME__|$HOME|g; s|__SERVER__|SERVERNAME|; s|__THISMAC__|$(hostname -s)|" \
+         ~/.claude/bin/session-archive.plist.example \
+         > ~/Library/LaunchAgents/local.session-archive.plist
+       launchctl load -w ~/Library/LaunchAgents/local.session-archive.plist
+
+  __SERVER__ may hold two names for the one server, its name at home and its
+  name on the tailnet; the first that answers is used.
+
+  Rollback, complete and immediate:
+    launchctl unload -w ~/Library/LaunchAgents/local.session-archive.plist
+    rm ~/Library/LaunchAgents/local.session-archive.plist
+
+  Health:  tail ~/Library/Logs/session-archive.log
+  Check:   the same environment as below, then: ~/.claude/bin/session-archive verify --remote
+
+  READING ITS STATUS. Exit 0 with "not reachable; nothing sent, nothing lost" is
+  the normal state away from home. Exit 3 means the server refused for space:
+  that one needs a person.
+
+  KeepAlive is deliberately absent: the job ends when it has sent what there is.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>              <string>local.session-archive</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__HOME__/.claude/bin/session-archive</string>
+        <string>push</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>SESSION_ARCHIVE_TO</key>    <string>__SERVER__</string>
+        <key>SESSION_ARCHIVE_HOST</key>  <string>__THISMAC__</string>
+        <key>SESSION_ARCHIVE_SSH</key>
+        <string>ssh -i __HOME__/.ssh/session-archive -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ControlMaster=no -o ControlPath=none</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>          <true/>
+    <key>StartInterval</key>      <integer>900</integer>
+    <key>LowPriorityIO</key>      <true/>
+    <key>ProcessType</key>        <string>Background</string>
+    <key>StandardOutPath</key>    <string>__HOME__/Library/Logs/session-archive.log</string>
+    <key>StandardErrorPath</key>  <string>__HOME__/Library/Logs/session-archive.log</string>
+</dict>
+</plist>

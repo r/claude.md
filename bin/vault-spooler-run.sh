@@ -1,11 +1,11 @@
 #!/bin/bash
 # Run the vault spooler with its config loaded.
 #
-# WHY THIS EXISTS, AND ONLY ON MACS. Linux machines run vault-spooler.service,
-# and systemd's EnvironmentFile= is what puts ~/.config/vault-spooler.env into
-# the process. launchd has no equivalent, so on macOS the env file is inert
-# unless something sources it -- which is how a Mac can sit for weeks with a
-# queue that captured dozens of notes and forwarded none. The config was not
+# WHY THIS EXISTS, AND ONLY ON MACS. The nucs run vault-spooler.service, and
+# systemd's EnvironmentFile= is what puts ~/.config/vault-spooler.env into the
+# process. launchd has no equivalent, so on macOS the env file is inert unless
+# something sources it -- which is how this Mac ended up with a queue that had
+# captured 27 notes since 2026-07-21 and forwarded none. The config was not
 # wrong; nothing was reading it, and nothing was running.
 #
 # Secrets stay in the 0600 env file and are never written into a plist, which is

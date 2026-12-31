@@ -1,8 +1,11 @@
-# Agent orchestration — structuring a fleet of subagents
+---
+name: agent-orchestration
+description: How to structure a fleet of subagents. Load BEFORE fanning out across three or more subagents or writing a Workflow script: an audit or a search across a whole codebase or many repos, a review with several lenses, a migration over many files, an investigation from several angles, a judge panel, adversarial verification. Load it too when a job is wide enough that one context may not hold it, to decide whether to fan out. It covers which pattern fits, each worker's model and brief, where run-state lives so a dead run can resume, what a worker does when it meets an irreversible step, and when not to orchestrate at all.
+---
 
-Load this when a task fans out across **multiple subagents or a `Workflow`** — a review with several
-lenses, a broad search, a migration over many files, a judge panel. It's the harness-level companion
-to `loops.md`: loops is about iterating one worker against a checker; this is about how many workers
+# Agent orchestration: structuring a fleet of subagents
+
+The companion to the `loops` skill. Loops is one worker against a checker; this is how many workers
 compose without stepping on each other.
 
 ## The one governing rule
@@ -34,7 +37,7 @@ has to live somewhere you can read after the fact.
 
 - **A fan-out over more than a handful of items writes run-state to a file.** `.claude/runs/<name>.md`
   in the project (or the `Workflow` journal, which already does this): the work list, per-item status,
-  results so far, open questions. Nodes read it and append to it. Same reason `loops.md` demands a
+  results so far, open questions. Nodes read it and append to it. Same reason the `loops` skill demands a
   ledger — it survives compaction, resume, and hand-off, and it's what `/resume` reads.
 - **Say how it resumes before you start it.** `Workflow` → `resumeFromRunId` plus
   `<transcriptDir>/journal.jsonl` (the longest unchanged prefix replays from cache). Anything else →
@@ -47,6 +50,21 @@ has to live somewhere you can read after the fact.
   worker is exactly the wrong place to make that call — it has the least context of anyone.
 - **Read the state before you diagnose the run.** When a workflow returns something empty or strange,
   the journal says what each agent actually returned. Check it before theorizing about why.
+
+## What a dispatch costs, and how to keep it small
+- **Name the model on every dispatch.** `sonnet` to search, read, gather facts or fan out. `haiku`
+  for a mechanical check (a file exists, a count, a format). Your own model for review, judgment
+  and anything whose miss is expensive: a cheap reviewer misses planted defects. Turn count beats
+  token price: a model that needs three tries is not the cheap one.
+- **Paths, not pastes.** Hand a worker the path of the brief, the diff and the files. Ask for its
+  report as a file plus a reply of fifteen lines at most. A pasted history stays in your context.
+- **A worker's reply starts with one status word:** `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED` or
+  `NEEDS_CONTEXT`. Tell it that "this is too hard" is an acceptable answer. Findings come as
+  `path:line` rows; a claim that something is absent says how it was checked.
+- **One fixer takes the whole list of findings.** Never one fixer per finding.
+- **Wait in long calls.** Five to ten minutes per wait; never poll with short timeouts.
+- **A worker that writes code needs the rules:** start its brief with `/software` or name the gate
+  in it. A subagent does not inherit the skills you loaded.
 
 ## Anti-patterns
 - **Personas orchestrating personas** — nesting hides cost and failure; flatten it.

@@ -3,8 +3,8 @@
 # silence the guardrail.
 #
 # Why this exists at all: the switch is three duplicated lines in each of the
-# ten switchable hooks (the list in `switchable` below; guardrail.py is the
-# eleventh hook and deliberately has no switch), and the failure mode of a kill
+# eight switchable hooks (the list in `switchable` below; guardrail.py
+# deliberately has no switch, and away.py has its own, CLAUDE_AWAY=off), and the failure mode of a kill
 # switch is silent in both directions. A typo in
 # one hook's `case` pattern leaves that hook running when you asked it to stop —
 # annoying. A stray `guardrail` in the pattern list disarms the deterministic
@@ -15,7 +15,7 @@
 # The tests are non-vacuous where it is cheap to make them so: for session_start
 # and statusline we assert the hook produces output WITHOUT the switch and none
 # WITH it, so a hook that was already silent for an unrelated reason can't pass
-# by accident. For the conditional hooks (doc_drift, morph, vault_*) the honest
+# by accident. For the conditional hooks (morph, vault_curator) the honest
 # assertion is the weaker one — exit 0 and no output — plus a grep that the
 # guard is actually present and names the right id.
 #
@@ -23,7 +23,7 @@
 set -u
 
 HOOKS="$(cd "$(dirname "$0")" && pwd)"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/claude-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 pass=0; fail=0; rc=0; out=""
@@ -57,13 +57,11 @@ run() {
 switchable="
 session_start          session_start.sh
 py_autoformat          py_autoformat.sh
-doc_drift              doc_drift.sh
 statusline             statusline.sh
 morph_global_stop      morph-global-stop.sh
 morph_global_prompt    morph-global-prompt.sh
 checkpoint             checkpoint.py
 vault_curator          vault_curator.py
-vault_nudge            vault_nudge.py
 denial_log             denial_log.py
 "
 
@@ -106,7 +104,7 @@ done
 # spellings gets it through, the switch has become an injection's off-button.
 guard_payload='{"session_id":"t","cwd":"'"$TMP"'","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push origin main"}}'
 
-for spelling in guardrail all "checkpoint,guardrail,doc_drift" "GUARDRAIL" " all "; do
+for spelling in guardrail all "checkpoint,guardrail,statusline" "GUARDRAIL" " all "; do
   out=$(printf '%s' "$guard_payload" | env "CLAUDE_HOOKS_OFF=$spelling" "$HOOKS/guardrail.py" 2>/dev/null)
   if printf '%s' "$out" | grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"ask"'; then
     ok "guardrail still fires with CLAUDE_HOOKS_OFF='$spelling'"
@@ -125,12 +123,12 @@ else
 fi
 
 # --- 4. matching is exact, and tolerates spaces -------------------------------
-# A prefix must not match: CLAUDE_HOOKS_OFF=doc leaves doc_drift running.
-run "doc" "session_start.sh"
+# A prefix must not match: CLAUDE_HOOKS_OFF=session leaves session_start running.
+run "session" "session_start.sh"
 if [ -n "$out" ]; then
-  ok "a prefix ('doc') does not match a longer id — matching is exact"
+  ok "a prefix ('session') does not match a longer id — matching is exact"
 else
-  bad "a prefix ('doc') does not match a longer id" "session_start went silent for an unrelated id"
+  bad "a prefix ('session') does not match a longer id" "session_start went silent for a prefix of its id"
 fi
 
 run "checkpoint, session_start" "session_start.sh"

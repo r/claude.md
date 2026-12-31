@@ -99,7 +99,7 @@ def test_enqueue_format() -> None:
     print("enqueue format:")
     with tempfile.TemporaryDirectory() as tmp:
         q = Path(tmp)
-        proc = enqueue(q, "Moved vault to host-b ZFS", "The dataset moved last week.")
+        proc = enqueue(q, "Moved vault to host-b ZFS", "The dataset moved on 2026-07-01.")
         check("exit 0", proc.returncode == 0, proc.stderr)
         files = pending(q)
         check("one note queued", len(files) == 1)
@@ -108,7 +108,7 @@ def test_enqueue_format() -> None:
         for field in ("type: change", "domain: infra", "host:", "project:", "confidence: high",
                       "source:", "created:", "id:", "status: unprocessed"):
             check("frontmatter has {}".format(field.rstrip(":")), field in text)
-        check("body present", "The dataset moved last week." in text)
+        check("body present", "The dataset moved on 2026-07-01." in text)
         check("title as h1", "# Moved vault to host-b ZFS" in text)
         check("no .tmp left", not list(q.glob("*.tmp")))
 
@@ -364,8 +364,8 @@ def test_local_delivery() -> None:
 
 
 def test_local_temp_is_never_scannable() -> None:
-    """The vault agent's scan skips non-.md files, so the temp must not end in .md
-    or a half-written note gets parsed and quarantined with an alarm."""
+    """The failure the personal agent flagged: her scan skips non-.md, so the temp must not end
+    in .md or a half-written note gets parsed and quarantined with a Slack alarm."""
     with tempfile.TemporaryDirectory() as d:
         q = Path(d) / "queue"; q.mkdir()
         inbox = Path(d) / "inbox"; inbox.mkdir()
@@ -378,8 +378,8 @@ def test_local_temp_is_never_scannable() -> None:
 
 
 def test_local_rejects_bad_filename() -> None:
-    """A name the proxy would have refused must be refused here too — and
-    quarantined rather than retried forever."""
+    """A name nginx would have refused must be refused here too — and quarantined
+    rather than retried forever."""
     with tempfile.TemporaryDirectory() as d:
         q = Path(d) / "queue"; q.mkdir()
         inbox = Path(d) / "inbox"; inbox.mkdir()
@@ -410,9 +410,8 @@ def test_local_replay_overwrites() -> None:
 
 
 def test_local_unwritable_keeps_everything() -> None:
-    """If the inbox is not writable — the state before the group permissions land —
-    nothing may be lost. It must behave like offline: keep everything, back off,
-    quarantine nothing."""
+    """If the inbox is not writable — the pre-sudo state on host-b — nothing may be
+    lost. It must behave like offline: keep everything, back off, quarantine nothing."""
     with tempfile.TemporaryDirectory() as d:
         q = Path(d) / "queue"; q.mkdir()
         inbox = Path(d) / "inbox"; inbox.mkdir()

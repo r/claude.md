@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""headless-budget: the daily cap on short headless Claude runs, and their log.
+
+the owner, 2026-12-31: a session may start short `claude -p` checks on Haiku or
+Sonnet without asking, up to CAP runs a day. Each batch leaves one line he can
+read. Past the cap the batch is not taken, and the session asks.
+
+    headless-budget status
+    headless-budget take N --model sonnet --why "routing eval, 126 requests x 2"
+    headless-budget run --model haiku --why "one probe" -- claude -p ... --model haiku --max-turns 3
+
+`take` exits 0 and writes one line when today's count plus N stays within the
+cap. It exits 3, and takes nothing, when it would not: queue the batch in
+NEEDS-APPROVAL.md. `run` takes 1, then runs the command and returns its exit
+code; it refuses a command that is not a short `claude -p` on the named model.
+
+The count is per home directory and per local day. The cap is a constant in this
+file: a session does not raise it; the owner does, in a commit.
+
+Python 3.8+, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from typing import Dict, List, Optional
+
+CAP = 300                      # runs per local day, per home directory
+MODELS = ("haiku", "sonnet")   # a run on a stronger model is not a cheap check
+MAX_TURNS = 6                  # "short": what `run` will start
+LOG_NAME = "headless-runs.jsonl"
+LOG_ENV = "CLAUDE_HEADLESS_LOG"            # tests
+STATE_ENV = "CLAUDE_CHECKPOINT_DIR"        # a contained session's one writable corner of ~/.claude
+EXIT_PAST_CAP = 3
+
+
+def home_log(env: Dict[str, str]) -> str:
+    return os.path.join(env.get("HOME") or os.path.expanduser("~"), ".claude", LOG_NAME)
+
+
+def write_path(env: Optional[Dict[str, str]] = None) -> str:
+    """Where this session's lines go: beside the guardrail's audit trail."""
+    env = dict(os.environ) if env is None else env
+    if env.get(LOG_ENV):
+        return os.path.expanduser(env[LOG_ENV])
+    if env.get(STATE_ENV):
+        return os.path.join(env[STATE_ENV], LOG_NAME)
+    return home_log(env)
+
+
+def read_paths(env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Every file that counts toward today: this session's, and the home's."""
+    env = dict(os.environ) if env is None else env
+    paths = [write_path(env)]
+    if not env.get(LOG_ENV) and home_log(env) not in paths:
+        paths.append(home_log(env))
+    return paths
+
+
+def today(now: Optional[float] = None) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+def records(paths: List[str], day: str) -> List[dict]:
+    out = []
+    for path in paths:
+        try:
+            with open(path, errors="replace") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("day") == day and isinstance(row.get("n"), int):
+                        out.append(row)
+        except OSError:
+            continue
+    return out
+
+
+def used(paths: List[str], day: str) -> int:
+    return sum(max(0, r["n"]) for r in records(paths, day))
+
+
+def model_ok(model: str) -> bool:
+    low = model.lower()
+    return any(m in low for m in MODELS)
+
+
+def take(n: int, model: str, why: str, env: Optional[Dict[str, str]] = None,
+         now: Optional[float] = None) -> "tuple[bool, str]":
+    """Count n runs against today. (taken?, one line for the caller to print)."""
+    env = dict(os.environ) if env is None else env
+    if n < 1:
+        return False, "headless-budget: N must be 1 or more"
+    if not model_ok(model):
+        return False, ("headless-budget: the standing approval covers Haiku and Sonnet only, not '{}'. "
+                       "A run on another model needs the owner's ok.".format(model))
+    if not why.strip():
+        return False, "headless-budget: --why is required: the log is for a person to read"
+    day = today(now)
+    path = write_path(env)
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    except OSError as error:
+        return False, "headless-budget: the log cannot be written ({}), so nothing is taken: no record, no run".format(error)
+    with os.fdopen(fd, "a") as handle:
+        try:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass  # two sessions racing can overshoot by one batch; the log still shows both
+        before = used(read_paths(env), day)
+        if before + n > CAP:
+            return False, ("headless-budget: past today's cap. {} of {} runs are used and this batch asks for {}. "
+                           "Nothing is taken. Queue the batch in NEEDS-APPROVAL.md, or run it tomorrow."
+                           .format(before, CAP, n))
+        row = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+            "day": day, "n": n, "model": model[:40], "why": " ".join(why.split())[:300],
+            "host": socket.gethostname().split(".")[0], "cwd": os.getcwd(),
+            "session": str(env.get("CLAUDE_SESSION_ID") or env.get("CLAUDE_CODE_SESSION_ID") or "")[:80],
+        }
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+    return True, "headless-budget: took {} ({}): {} of {} used today".format(n, model, before + n, CAP)
+
+
+def short_claude_run(cmd: List[str], model: str) -> Optional[str]:
+    """Why `run` refuses this command, or None."""
+    if not cmd or os.path.basename(cmd[0]) != "claude":
+        return "the command is not `claude`"
+    if "-p" not in cmd and "--print" not in cmd:
+        return "the command is not a headless run (no -p)"
+    named = [cmd[i + 1] for i, t in enumerate(cmd[:-1]) if t == "--model"]
+    named += [t.split("=", 1)[1] for t in cmd if t.startswith("--model=")]
+    if len(named) != 1 or not model_ok(named[0]) or model.lower() not in named[0].lower():
+        return "the command must name the same model once (--model {})".format(model)
+    turns = [cmd[i + 1] for i, t in enumerate(cmd[:-1]) if t == "--max-turns"]
+    turns += [t.split("=", 1)[1] for t in cmd if t.startswith("--max-turns=")]
+    if len(turns) != 1 or not turns[0].isdigit() or not 1 <= int(turns[0]) <= MAX_TURNS:
+        return "the command must set --max-turns from 1 to {}".format(MAX_TURNS)
+    return None
+
+
+def status(env: Optional[Dict[str, str]] = None, now: Optional[float] = None) -> str:
+    day = today(now)
+    rows = records(read_paths(env), day)
+    lines = ["{} of {} headless runs used today ({}), in {} batch(es)".format(
+        sum(r["n"] for r in rows), CAP, day, len(rows))]
+    for r in rows:
+        lines.append("  {}  {:>4}  {:<8} {}".format(str(r.get("ts", ""))[11:16], r["n"],
+                                                   str(r.get("model", ""))[:8], r.get("why", "")))
+    return "\n".join(lines)
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="headless-budget", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="verb")
+    sub.add_parser("status")
+    for verb in ("take", "run"):
+        p = sub.add_parser(verb)
+        if verb == "take":
+            p.add_argument("n", type=int)
+        p.add_argument("--model", required=True)
+        p.add_argument("--why", required=True)
+        if verb == "run":
+            p.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = ap.parse_args(argv)
+    if args.verb == "status" or args.verb is None:
+        print(status())
+        return 0
+    if args.verb == "take":
+        taken, line = take(args.n, args.model, args.why)
+        print(line, file=sys.stderr if not taken else sys.stdout)
+        return 0 if taken else EXIT_PAST_CAP
+    cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
+    refusal = short_claude_run(cmd, args.model)
+    if refusal:
+        print("headless-budget: not started: " + refusal, file=sys.stderr)
+        return 2
+    taken, line = take(1, args.model, args.why)
+    print(line, file=sys.stderr)
+    if not taken:
+        return EXIT_PAST_CAP
+    return subprocess.call(cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

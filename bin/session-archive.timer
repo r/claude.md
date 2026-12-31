@@ -1,0 +1,15 @@
+# systemd USER timer for session-archive.service: a sweep every 15 minutes, and
+# one 5 minutes after boot. Install, health and rollback are in the .service file.
+#
+# A timer, not a hook: a contained session cannot write outside its project,
+# SessionEnd gets 1.5 seconds, and a day-long run has no session end at all.
+[Unit]
+Description=Archive Claude session transcripts every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

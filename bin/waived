@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""waived — read the guardrail's audit trail: every ask it did not make.
+
+The guardrail lets three things through that it once asked about: a
+fast-forward push to the main of a repo Claude started, the same in a repo that
+is yours alone, and a script it cannot read. Each time it writes one line. This
+prints those lines, oldest first.
+
+    waived                 every record on this machine
+    waived --unattended    only what happened in a session nobody sat in
+    waived --away          only requests met while nobody was at the terminal
+    waived --days 7        only the last week
+    waived --json          the records as JSON lines, for jq
+
+Where the lines are: ~/.claude/waived.jsonl, and for a contained session
+~/.claude/checkpoints-contained/<project>/waived.jsonl, the one corner of
+~/.claude it can write. The same line is in the session's transcript after the
+word "guardrail-waived", so wherever the transcripts are kept, the trail is too.
+
+A record says the guardrail did not ask. Whether the command then ran, and what
+it did, is in the transcript under the record's session and tool_use_id.
+
+The same file holds what hooks/away.py wrote: a request for permission that
+came when nobody had typed for a while. `away:refused` was refused in place of
+a dialog; `away:would-refuse` is the same request under CLAUDE_AWAY=observe,
+where the dialog still showed. Neither is a waived ask, and the summary counts
+them apart.
+
+STDLIB ONLY, Python 3.8 floor. It reads; it never writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+Record = Dict[str, Any]
+
+
+def sources(home: str, env: Dict[str, str]) -> List[str]:
+    """Every file a guardrail on this machine may have written to."""
+    base = os.path.join(home, ".claude")
+    paths = [os.path.join(base, "waived.jsonl")]
+    paths += sorted(glob.glob(os.path.join(base, "checkpoints-contained", "*", "waived.jsonl")))
+    for extra in (env.get("CLAUDE_WAIVED_LOG"),
+                  os.path.join(env["CLAUDE_CHECKPOINT_DIR"], "waived.jsonl")
+                  if env.get("CLAUDE_CHECKPOINT_DIR") else None):
+        if extra:
+            paths.append(os.path.expanduser(extra))
+    seen: List[str] = []
+    for path in paths:
+        real = os.path.realpath(path)
+        if real not in seen and os.path.isfile(real):
+            seen.append(real)
+    return seen
+
+
+def load(paths: List[str]) -> Tuple[List[Record], int]:
+    """The records, oldest first, and how many lines could not be read."""
+    records: List[Record] = []
+    bad = 0
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            bad += 1
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                bad += 1
+                continue
+            if isinstance(record, dict) and record.get("kind") and record.get("ts"):
+                records.append(record)
+            else:
+                bad += 1
+    records.sort(key=lambda r: str(r.get("ts")))
+    return records, bad
+
+
+def is_away(record: Record) -> bool:
+    return str(record.get("kind", "")).startswith("away:")
+
+
+def select(records: List[Record], unattended: bool, since: Optional[str], away: bool = False) -> List[Record]:
+    out = []
+    for record in records:
+        if unattended and record.get("attended") is not False:
+            continue
+        if away and not is_away(record):
+            continue
+        if since and str(record.get("ts")) < since:
+            continue
+        out.append(record)
+    return out
+
+
+def render(records: List[Record], home: str) -> List[str]:
+    lines = []
+    for r in records:
+        cwd = str(r.get("cwd") or "")
+        if home and cwd.startswith(home):
+            cwd = "~" + cwd[len(home):]
+        lines.append("{}  {:<12} {:<10} {:<18} {}  {}".format(
+            str(r.get("ts", ""))[:16].replace("T", " "),
+            str(r.get("host", ""))[:12],
+            "attended" if r.get("attended") else "UNATTENDED",
+            str(r.get("kind", ""))[:18],
+            cwd,
+            r.get("subject", ""),
+        ))
+    return lines
+
+
+def summary(records: List[Record], bad: int, files: int) -> str:
+    waivers = [r for r in records if not is_away(r)]
+    alone = sum(1 for r in waivers if r.get("attended") is False)
+    kinds: Dict[str, int] = {}
+    for r in records:
+        kinds[str(r.get("kind"))] = kinds.get(str(r.get("kind")), 0) + 1
+    parts = ", ".join("{} {}".format(n, k) for k, n in sorted(kinds.items()))
+    text = "{} waived ask(s) in {} file(s): {} with nobody in the session".format(
+        len(waivers), files, alone)
+    refused = kinds.get("away:refused", 0)
+    watched = kinds.get("away:would-refuse", 0)
+    if refused or watched:
+        text += "; while nobody was at the terminal, {} request(s) refused and {} seen but not refused".format(
+            refused, watched)
+    if parts:
+        text += " ({})".format(parts)
+    if bad:
+        text += "; {} line(s) or file(s) could not be read".format(bad)
+    return text
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="waived", description=(__doc__ or "").split("\n")[0])
+    parser.add_argument("--unattended", action="store_true",
+                        help="only sessions nobody sat in")
+    parser.add_argument("--away", action="store_true",
+                        help="only requests met while nobody was at the terminal")
+    parser.add_argument("--days", type=float, help="only the last N days")
+    parser.add_argument("--json", action="store_true", help="JSON lines, for jq")
+    args = parser.parse_args(argv)
+
+    home = os.path.expanduser("~")
+    paths = sources(home, dict(os.environ))
+    records, bad = load(paths)
+    since = None
+    if args.days is not None:
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - args.days * 86400))
+    chosen = select(records, args.unattended, since, args.away)
+    if args.json:
+        for record in chosen:
+            print(json.dumps(record, sort_keys=True))
+    else:
+        for line in render(chosen, home):
+            print(line)
+        print(summary(chosen, bad, len(paths)), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

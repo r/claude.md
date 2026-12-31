@@ -87,7 +87,7 @@ if [ "$LINT" -eq 1 ]; then
   # lines on purpose, and reflowing them would make the fixture harder to read
   # than the rule is worth.
   #
-  # py38 is the floor on purpose: older hosts in a fleet still ship 3.8, and both
+  # py38 is the floor on purpose: nuc-class hosts still ship 3.8, and both
   # guardrail.py and checkpoint.py carry scars from PEP 585/604 syntax that
   # parsed fine on the dev box and crashed the hook everywhere else.
   if command -v ruff >/dev/null 2>&1 || command -v uvx >/dev/null 2>&1; then

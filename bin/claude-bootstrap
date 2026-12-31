@@ -38,7 +38,7 @@ Usage: claude-bootstrap --from USER@HOST [options]
 
   --from USER@HOST   Home host holding the bootstrap profile + CA. Required.
   --profile PATH     Profile path on the home host (default: .claude-bootstrap.profile)
-  --no-agent         Skip the personal-agent mTLS client cert + agent.env
+  --no-agent          Skip the the personal agent mTLS client cert + agent.env
   --no-otel          Skip the telemetry spooler + otel.env
   --force-cert       Re-mint this machine's client cert even if one exists
   --dry-run          Print what would happen; change nothing
@@ -132,17 +132,42 @@ ok "profile loaded ($(printf '%s' "$PROFILE_CONTENT" | grep -c '^[A-Z]') setting
 # credentials are untracked and left exactly where they are.
 say "attaching $CLAUDE_DIR to the config repo"
 run mkdir -p "$CLAUDE_DIR"
+# settings.json is GENERATED now (bin/claude-settings): settings.base.json is the
+# tracked, shared half, and this machine's own values live in the untracked
+# settings.machine.json. A `reset --hard` onto that from a checkout that still
+# tracks settings.json would DELETE the file, edits and all, so the cut-over
+# untracks it first (the file on disk is left alone) and keeps the committed
+# copy, which tells `migrate` which of the file's values were local edits.
+SETTINGS_WAS=""
 if [ -d "$CLAUDE_DIR/.git" ]; then
   ok "already a git repo — fetching"
   run git -C "$CLAUDE_DIR" fetch origin
+  if ! $DRY_RUN && git -C "$CLAUDE_DIR" ls-files --error-unmatch settings.json >/dev/null 2>&1 \
+      && ! git -C "$CLAUDE_DIR" cat-file -e origin/main:settings.json 2>/dev/null; then
+    backup "$CLAUDE_DIR/settings.json"
+    SETTINGS_WAS="$CLAUDE_DIR/.settings.premigrate-was.json"
+    git -C "$CLAUDE_DIR" show HEAD:settings.json > "$SETTINGS_WAS"
+    git -C "$CLAUDE_DIR" rm --cached -q settings.json
+  fi
   run git -C "$CLAUDE_DIR" reset --hard origin/main
 else
   backup "$CLAUDE_DIR/settings.json"
+  # A fresh machine adopts the shared settings: what Claude Code wrote here
+  # before this ran is in the backup above, not carried into the overlay.
+  [ -f "$CLAUDE_DIR/settings.json" ] && SETTINGS_WAS="$CLAUDE_DIR/settings.json"
   run git -C "$CLAUDE_DIR" init -q
   run git -C "$CLAUDE_DIR" remote add origin "$CLAUDE_REPO"
   run git -C "$CLAUDE_DIR" fetch -q origin
   run git -C "$CLAUDE_DIR" reset --hard origin/main
   ok "config checked out (runtime state and credentials untouched)"
+fi
+if ! $DRY_RUN && [ -f "$CLAUDE_DIR/bin/claude-settings" ]; then
+  if python3 "$CLAUDE_DIR/bin/claude-settings" migrate ${SETTINGS_WAS:+--was "$SETTINGS_WAS"} >/dev/null; then
+    ok "settings.json generated from settings.base.json + settings.machine.json"
+  else
+    warn "claude-settings migrate failed; run it by hand: python3 $CLAUDE_DIR/bin/claude-settings migrate"
+  fi
+  case "$SETTINGS_WAS" in *premigrate*) rm -f "$SETTINGS_WAS" ;; esac
 fi
 
 # `init` + `fetch` + `reset --hard` checks the code out but leaves the branch with
@@ -195,7 +220,7 @@ else
 fi
 
 if $WITH_AGENT; then
-  : "${CA_GEN:?profile must set CA_GEN to enable the agent bridge (path to generate-client-certificate.sh)}"
+  : "${CA_GEN:?profile must set CA_GEN to enable the personal agent (path to generate-client-certificate.sh)}"
   : "${CA_CERT_DIR:?profile must set CA_CERT_DIR}"
   : "${CA_KEY_DIR:?profile must set CA_KEY_DIR}"
 
@@ -320,19 +345,15 @@ EOF
   fi
 fi
 
-# ── 6. personal agent bridge ─────────────────────────────────────────────────
-# Optional: an agent you run yourself (an A2A/OpenAI-compatible endpoint behind
-# mTLS). Skipped entirely when the profile sets no AGENT_URL.
+# ── 6. the personal agent ──────────────────────────────────────────────────────────────────
 if $WITH_AGENT && [ -n "${AGENT_URL:-}" ]; then
-  : "${AGENT_KEY:?profile must set AGENT_KEY to enable the agent bridge}"
-  say "agent bridge"
+  : "${AGENT_KEY:?profile must set AGENT_KEY to enable the personal agent}"
+  say "agent"
   write600 "$CLAUDE_DIR/agent.env" <<EOF
-# mTLS bridge to your personal agent. Gitignored — never commit.
+# A2A bridge to the personal agent. Gitignored — never commit.
 # Client cert is THIS MACHINE'S ($CLIENT_NAME) — revoke it alone if lost.
 AGENT_URL=$AGENT_URL
 AGENT_KEY=$AGENT_KEY
-# Model id the endpoint expects. The default is an upstream product id
-# (Nous Research's hermes-agent); set AGENT_MODEL in the profile for yours.
 AGENT_MODEL=${AGENT_MODEL:-hermes-agent}
 AGENT_CACERT=$TLS_DIR/ca-chain.pem
 AGENT_CLIENT_CERT=$TLS_DIR/$CLIENT_NAME.pem
@@ -383,30 +404,22 @@ if $WITH_OTEL; then
   fi
 fi
 
-# The bridge is exercised through whatever skill wraps it: skills/<AGENT_SKILL>/
-# <AGENT_SKILL>, an executable that takes a prompt and prints the reply. The
-# name comes from the profile (AGENT_SKILL, default ask-agent); no such skill
-# means nothing to verify, not a failure.
 if $WITH_AGENT && [ -n "${AGENT_URL:-}" ]; then
-  AGENT_SKILL="${AGENT_SKILL:-ask-agent}"
-  AGENT_SKILL_BIN="$CLAUDE_DIR/skills/$AGENT_SKILL/$AGENT_SKILL"
-  if [ -x "$AGENT_SKILL_BIN" ]; then
-    if "$AGENT_SKILL_BIN" "reply with exactly: bootstrap ok" >/dev/null 2>&1; then
-      ok "agent mTLS bridge answered via skills/$AGENT_SKILL — client cert accepted"
+  if [ -x "$CLAUDE_DIR/skills/ask-agent/ask-agent" ]; then
+    if "$CLAUDE_DIR/skills/ask-agent/ask-agent" "reply with exactly: bootstrap ok" >/dev/null 2>&1; then
+      ok "agent mTLS bridge answered — client cert accepted"
     else
-      warn "agent did not answer via skills/$AGENT_SKILL (off-network, or the CA/cert path is wrong)"
+      warn "agent did not answer (off-network, or the CA/cert path is wrong)"
     fi
-  else
-    ok "agent.env written; no skills/$AGENT_SKILL skill to exercise it with (set AGENT_SKILL in the profile if yours is named differently)"
   fi
 fi
 
 # Exercise the guardrail the way Claude Code actually calls it: feed a real
 # PreToolUse payload to the hook and require it to DENY. Unit tests alone aren't
-# enough — the hook is fail-open, so ANY import error on this machine (a Python
-# version that can't parse the module, a missing file) makes it exit 0 silently
-# and the destructive-command net is simply gone. This check is the only thing
-# standing between "installed" and "installed and actually protecting you".
+# enough — the hook fails closed, so ANY import error on this machine (a Python
+# version that can't parse the module, a missing file) stops every Bash, Write
+# and Edit call in the first session. This check finds that here, at install
+# time, with the fix named, and not in the middle of somebody's work.
 GUARD_OUT="$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"},"cwd":"/"}' \
   | python3 "$CLAUDE_DIR/hooks/guardrail.py" 2>/dev/null || true)"
 if printf '%s' "$GUARD_OUT" | grep -q '"permissionDecision": *"deny"'; then
@@ -416,7 +429,7 @@ if printf '%s' "$GUARD_OUT" | grep -q '"permissionDecision": *"deny"'; then
     || warn "guardrail denies, but its rule tests fail — inspect hooks/test_guardrail.py"
 else
   warn "GUARDRAIL IS NOT PROTECTING YOU. The live hook did not deny 'rm -rf /'."
-  warn "  It is fail-open, so it is currently allowing every destructive command."
+  warn "  It fails closed, so Bash, Write and Edit will be blocked until it runs."
   warn "  Diagnose with:  python3 $CLAUDE_DIR/hooks/guardrail.py <<< '{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf /\"}}'"
   warn "  Most likely cause: this machine's python3 ($(python3 -V 2>&1)) cannot import the hook."
 fi

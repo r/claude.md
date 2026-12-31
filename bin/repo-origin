@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Read or record who started a git repo — the overlay the guardrail consults
+"""Read or record whose mainline a git repo's is — what the guardrail consults
 before it gates a push to main.
 
-The default answer needs no bookkeeping at all: a repo's root commit already
-records who scaffolded it, and one carrying `Co-Authored-By: Claude` is Claude's
-own. This tool exists for the cases that verdict gets wrong, and it writes the
+The default answer needs no bookkeeping at all. A repo's root commit records who
+scaffolded it, and one carrying `Co-Authored-By: Claude` is Claude's own
+("claude": push main freely). A repo a person started, in which every commit is
+theirs or Claude's, is theirs alone ("solo": a fast-forward push to main is
+free; a force still asks). Any other author makes it "human": the push asks.
+
+"Theirs" is git's `user.email`, plus any other address you commit under:
+
+    git config --global --add guardrail.me other@address
+
+This tool exists for the cases that verdict gets wrong, and it writes the
 override to ~/.claude/repo-origins.json — NOT into the repo, which stays clean.
 
     repo-origin                      # what is this repo, and why
-    repo-origin ~/code/foo           # ...for another repo
+    repo-origin ~/code/foo     # ...for another repo
     repo-origin --set claude --note "scaffolded by Claude; my commits are typos"
-    repo-origin --set human          # re-impose the gate on a Claude-made repo
+    repo-origin --set human          # re-impose the gate (a Claude-made or solo repo)
     repo-origin --unset              # drop the override, back to the root commit
     repo-origin --list               # every override on this machine
 
 Entries are keyed by ROOT COMMIT SHA, so one follows the project across clones,
-paths, and hosts (if ~/.claude is a shared or synced home, every instance sees it).
+paths, and hosts (~/.claude is an NFS home, so every instance shares the file).
 
 STDLIB ONLY, and it must import under the fleet's oldest Python (3.8) — same
 constraint as the hooks, for the same reason.
@@ -26,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,6 +43,10 @@ from typing import Any, Dict, List, Optional
 DB_ENV = "CLAUDE_REPO_ORIGINS"
 DB_DEFAULT = "~/.claude/repo-origins.json"
 VALID = ("claude", "human")
+# Author addresses that are nobody's mainline to protect. Keep in step with
+# hooks/guardrail.py, which decides; this tool only explains.
+NOT_A_PERSON = {"noreply@anthropic.com"}
+BOT_ADDRESS = re.compile(r"\[bot\]@users\.noreply\.github\.com$")
 
 
 def db_path() -> str:
@@ -73,7 +86,7 @@ def load_db(path: str) -> Dict[str, Any]:
 
 
 def save_db(path: str, data: Dict[str, Any]) -> None:
-    """Atomic replace: several Claude instances may share this file, and a
+    """Atomic replace: several Claude instances share this file over NFS, and a
     half-written overlay would read as 'no override' — which fails closed, but
     silently loses what was recorded."""
     directory = os.path.dirname(path) or "."
@@ -106,9 +119,24 @@ def inferred_origin(directory: str, roots: List[str]) -> Optional[str]:
     return "claude"
 
 
+def other_authors(directory: str) -> Optional[List[str]]:
+    """Author addresses on HEAD that are not the owner's, Claude's or a bot's.
+    [] means the repo is the owner's alone; None means it could not be told."""
+    mine = set()
+    for flag, key in (("--get", "user.email"), ("--get-all", "guardrail.me")):
+        mine.update(e.lower() for e in (git(directory, "config", flag, key) or "").split())
+    authors = git(directory, "log", "--format=%ae", "HEAD")
+    if not mine or authors is None:
+        return None
+    return sorted(
+        a for a in set(authors.lower().split())
+        if a not in mine and a not in NOT_A_PERSON and not BOT_ADDRESS.search(a)
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Read or record who started a repo (the guardrail's mainline gate).",
+        description="Read or record whose mainline a repo's is (the guardrail's mainline gate).",
     )
     ap.add_argument("path", nargs="?", default=".", help="repo to inspect (default: cwd)")
     ap.add_argument("--set", dest="set_to", choices=VALID, help="record an override")
@@ -168,12 +196,23 @@ def main() -> int:
     if verdict is None:
         print("%s: unknown — the gate stands" % directory)
         return 0
-    why = (
-        "root commit is Claude's"
-        if verdict == "claude"
-        else "root commit is a person's" + (" (%d roots)" % len(roots) if len(roots) > 1 else "")
-    )
+    if verdict == "claude":
+        why = "root commit is Claude's"
+    else:
+        why = "root commit is a person's" + (" (%d roots)" % len(roots) if len(roots) > 1 else "")
+        others = other_authors(directory)
+        if others == []:
+            verdict = "solo"
+            why += (", and every commit is yours or Claude's: a fast-forward push to main is free"
+                    " in a session you sit in; a headless one still asks")
+        elif others is None:
+            why += ", and its authors could not be read: the gate stands"
+        else:
+            shown = ", ".join(others[:5]) + (" and %d more" % (len(others) - 5) if len(others) > 5 else "")
+            why += ", and it has commits by " + shown
     print("%s: %s (%s, root %s)" % (directory, verdict, why, key[:8]))
+    if verdict == "human" and others:
+        print("  if an address above is yours: git config --global --add guardrail.me ADDRESS")
     return 0
 
 

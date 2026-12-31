@@ -4,8 +4,13 @@ Skills are model-invoked procedures with bundled files — a reusable playbook C
 it's relevant, optionally with scripts attached. Each skill is a directory with a `SKILL.md`
 (name + description + instructions) and any helper files it needs.
 
-This template ships **no personal skills** — they're where your private integrations live, so they're
-yours to add. Drop a directory here (e.g. `skills/my-thing/SKILL.md`) and Claude will pick it up.
+Seven ship here, and `CLAUDE.md` says when to load each. Three are **templates you fill in**:
+`homelab` (your hosts), `networking` (your network) and `voice` (your writing voice). `install.sh`
+keeps a filled-in one: once the file differs from the template, a later install never overwrites it.
+
+Your private integrations are yours to add: drop a directory here (e.g. `skills/my-thing/SKILL.md`)
+and Claude will pick it up. A re-install replaces `skills/` whole, apart from those three; yours is
+then in `~/.claude/.backup-<timestamp>/skills/`.
 
 ## A pattern worth stealing: A2A over MCP for personal data
 
@@ -31,7 +36,7 @@ bridge lives.
 
 The other shape worth stealing runs the opposite direction — a skill that needs to *write* somewhere
 durable. `bin/vault-write` and `bin/vault-spooler.py` in this repo are a working instance (the README
-covers their mechanics); the skill on top is only the judgment layer deciding what's worth recording.
+covers their mechanics); a skill on top is only the judgment layer deciding what's worth recording.
 The shape itself:
 
 - **Capture is a plain file write.** Enqueuing touches the local disk and nothing else — no daemon,

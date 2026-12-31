@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""morph-import — fill a Morph store from the session archive: each finished session once, whole.
+
+The archive (bin/session-archive) is the record: raw transcripts from every machine, byte for
+byte. Morph is one reader of it. This tool builds a Morph store *from* the archive, so the capture
+never depends on Morph being installed, fast or right. When Morph's format improves, delete the
+store and run this again: the whole history comes back from the archive.
+
+    morph-import run                 # import every finished session that is not in the store yet
+    morph-import run --limit 50      # at most 50 sessions this run
+    morph-import run --dry-run       # say what would be imported; write nothing
+    morph-import status              # imported, waiting, skipped
+
+It repairs what the Stop hook (hooks/morph-global-stop.sh) gets wrong:
+  - nothing is cut: every message, command and result goes in whole (the hook cuts at 2,000);
+  - a session is one run, imported once it has been quiet for six hours (the hook stores a
+    session again on every turn);
+  - every event carries the time it happened (the hook stamps the time of the import);
+  - permission decisions, refusals and token counts are kept (the hook drops them);
+  - a record whose shape it does not know goes in as a note holding the record, so no line of a
+    transcript is lost;
+  - it reads the archive, so every machine's sessions are there (the hook sees one machine).
+
+The store is its own: MORPH_IMPORT_STORE, by default ~/claude-archive-morph. The older store
+that the hook wrote (~/.claude/morph-traces) is never read and never touched.
+
+It never deletes and never fills a disk: before each session it checks free space against a floor
+(MORPH_IMPORT_FLOOR_GB, 20), and it stops there, saying so. A session whose trace would pass
+MORPH_IMPORT_MAX_MB (256) is skipped and listed: the archive still holds it.
+
+Exit: 0 done, 1 some sessions failed, 2 cannot start (no archive, no store, no morph), 3 another
+run holds the lock. Stdlib only, Python 3.8.
+"""
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+ARCHIVE = os.environ.get("SESSION_ARCHIVE", os.path.join(HOME, "claude-archive"))
+STORE = os.environ.get("MORPH_IMPORT_STORE", os.path.join(HOME, "claude-archive-morph"))
+FLOOR_GB = float(os.environ.get("MORPH_IMPORT_FLOOR_GB", "20"))
+MAX_MB = float(os.environ.get("MORPH_IMPORT_MAX_MB", "256"))
+SETTLE_HOURS = float(os.environ.get("MORPH_IMPORT_SETTLE_HOURS", "6"))
+MORPH_TIMEOUT = 600
+
+READ_TOOLS = {"Read", "Grep", "Glob", "SemanticSearch"}
+EDIT_TOOLS = {"StrReplace", "Write", "EditNotebook", "Delete", "Edit", "MultiEdit", "NotebookEdit"}
+# Fields of a transcript record that say what happened around a message. They ride on the first
+# event made from the record.
+META = ("uuid", "parentUuid", "isSidechain", "permissionDecision", "toolDenialKind", "entrypoint",
+        "version", "gitBranch", "cwd", "sessionId", "agentId", "requestId", "sandboxed")
+
+
+class Stop(Exception):
+    """The run cannot go on. The message is for a person."""
+
+
+def find_morph():
+    for cand in (os.environ.get("MORPH_BIN"), os.path.join(HOME, ".local", "bin", "morph"), shutil.which("morph")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def sources(archive):
+    """Every transcript in the archive, as (key, path). The key is its path under the archive."""
+    out = []
+    for dirpath, dirnames, names in os.walk(archive):
+        dirnames.sort()
+        for n in sorted(names):
+            if n.endswith(".jsonl") and ".superseded-" not in n and n not in ("waived.jsonl", "denials.jsonl"):
+                p = os.path.join(dirpath, n)
+                out.append((os.path.relpath(p, archive), p))
+    return out
+
+
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(c.get("text", "")) if isinstance(c, dict) else str(c) for c in content)
+    return "" if content is None else json.dumps(content, ensure_ascii=False)
+
+
+def tool_event(part):
+    name = part.get("name") or "unknown_tool"
+    inp = part.get("input") if isinstance(part.get("input"), dict) else {}
+    whole = json.dumps(inp, ensure_ascii=False)
+    if name in READ_TOOLS:
+        kind = "file_read"
+        payload = {"text": whole, "name": name,
+                   "path": inp.get("path") or inp.get("file_path") or inp.get("glob_pattern") or inp.get("pattern") or ""}
+    elif name in EDIT_TOOLS:
+        kind = "file_edit"
+        payload = {"text": whole, "name": name,
+                   "path": inp.get("path") or inp.get("file_path") or inp.get("target_notebook") or inp.get("notebook_path") or ""}
+    elif name in ("Shell", "Bash"):
+        kind, payload = "tool_call", {"text": str(inp.get("command") or ""), "name": name, "input": whole}
+    elif name in ("Task", "Agent"):
+        kind, payload = "tool_call", {"text": str(inp.get("description") or inp.get("prompt") or ""), "name": name, "input": whole}
+    else:
+        kind, payload = "tool_call", {"text": whole, "name": name, "input": whole}
+    payload["tool_use_id"] = part.get("id")
+    return kind, payload
+
+
+def events_of(path, fallback_ts):
+    """One transcript -> a list of events. Every line of the file becomes at least one event."""
+    events, last_ts, stats = [], fallback_ts, {"lines": 0, "unparsed": 0, "notes": 0, "tokens_in": 0, "tokens_out": 0, "model": ""}
+
+    def add(kind, payload, ts):
+        events.append({"id": "evt_%d" % len(events), "seq": len(events), "ts": ts, "kind": kind, "payload": payload})
+
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            stats["lines"] += 1
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                rec = None
+            if not isinstance(rec, dict):
+                stats["unparsed"] += 1
+                add("note", {"text": line, "unparsed": True}, last_ts)
+                continue
+            ts = rec.get("timestamp") if isinstance(rec.get("timestamp"), str) else last_ts
+            last_ts = ts
+            msg = rec.get("message") if isinstance(rec.get("message"), dict) else None
+            rtype = rec.get("type")
+            if rtype not in ("user", "assistant") or msg is None:
+                stats["notes"] += 1
+                add("note", {"text": json.dumps(rec, ensure_ascii=False), "record_type": str(rtype)}, ts)
+                continue
+            meta = {k: rec[k] for k in META if rec.get(k) is not None}
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+            if usage:
+                meta["usage"] = usage
+                stats["tokens_in"] += int(usage.get("input_tokens") or 0)
+                stats["tokens_out"] += int(usage.get("output_tokens") or 0)
+            if msg.get("model"):
+                meta["model"] = msg["model"]
+                stats["model"] = stats["model"] or str(msg["model"])
+            who = "user" if (msg.get("role") or rtype) in ("user", "human") else "assistant"
+            content = msg.get("content")
+            parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
+            first = len(events)
+            for part in parts:
+                if not isinstance(part, dict):
+                    add(who, {"text": str(part)}, ts)
+                    continue
+                ptype = part.get("type") or "text"
+                if ptype == "text":
+                    add(who, {"text": str(part.get("text") or "")}, ts)
+                elif ptype == "tool_use":
+                    kind, payload = tool_event(part)
+                    add(kind, payload, ts)
+                elif ptype == "tool_result":
+                    add("tool_result", {"text": text_of(part.get("content") if "content" in part else part.get("output")),
+                                        "tool_use_id": part.get("tool_use_id"), "is_error": bool(part.get("is_error"))}, ts)
+                else:
+                    # thinking, images, documents, and whatever comes next: kept as they are.
+                    add("note", {"text": json.dumps(part, ensure_ascii=False), "part_type": str(ptype)}, ts)
+            if len(events) == first:
+                add("note", {"text": json.dumps(rec, ensure_ascii=False), "record_type": str(rtype)}, ts)
+            if meta:
+                events[first]["payload"]["meta"] = meta
+            extra = rec.get("toolUseResult")
+            if extra is not None and len(events) > first:
+                events[-1]["payload"]["tool_use_result"] = extra
+    return events, stats
+
+
+class Manifest:
+    """What is in the store. An append-only file; the last line for a key wins."""
+
+    def __init__(self, store):
+        self.dir = os.path.join(store, ".morph-import")
+        self.path = os.path.join(self.dir, "imported.jsonl")
+        self.rows = {}
+        if os.path.isfile(self.path):
+            with open(self.path, errors="replace") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("key"):
+                        self.rows[row["key"]] = row
+
+    def add(self, row):
+        os.makedirs(self.dir, exist_ok=True)
+        with open(self.path, "a") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self.rows[row["key"]] = row
+
+
+def plan(archive, manifest, now, settle_hours):
+    todo, waiting, done, skipped = [], [], 0, 0
+    for key, path in sources(archive):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        row = manifest.rows.get(key)
+        if row and row.get("size") == st.st_size:
+            done += row.get("state") == "imported"
+            skipped += row.get("state") == "skipped"
+            continue
+        if now - st.st_mtime < settle_hours * 3600:
+            waiting.append(key)
+            continue
+        todo.append((key, path, st.st_size, "grew" if row else "new"))
+    return todo, waiting, done, skipped
+
+
+def morph(binary, store, args):
+    try:
+        r = subprocess.run([binary] + args, cwd=store, capture_output=True, text=True, timeout=MORPH_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise Stop("morph %s did not finish: %s" % (args[0], e))
+    if r.returncode != 0:
+        raise Stop("morph %s failed: %s" % (" ".join(args[:2]), (r.stderr or r.stdout).strip()[:300]))
+    return r.stdout.strip()
+
+
+def import_one(binary, store, key, path, size, pipeline, max_bytes):
+    mtime = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.stat(path).st_mtime))
+    events, stats = events_of(path, mtime)
+    parts = key.split(os.sep)
+    marker = {"id": "evt_source", "seq": 0, "ts": events[0]["ts"] if events else mtime, "kind": "note",
+              "payload": {"text": "archived session %s" % key, "archive_key": key, "host": parts[0] if parts else ""}}
+    for e in events:
+        e["seq"] += 1
+    trace = {"type": "trace", "events": [marker] + events}
+    blob = json.dumps(trace, ensure_ascii=False, separators=(",", ":"))
+    if len(blob.encode("utf-8", "replace")) > max_bytes:
+        return {"key": key, "size": size, "state": "skipped", "why": "its trace is %d MB, over the limit" % (len(blob) >> 20)}
+    cwd = next((e["payload"]["meta"].get("cwd") for e in events if isinstance(e["payload"].get("meta"), dict) and e["payload"]["meta"].get("cwd")), "")
+    session = next((e["payload"]["meta"].get("sessionId") for e in events if isinstance(e["payload"].get("meta"), dict) and e["payload"]["meta"].get("sessionId")),
+                   os.path.basename(path)[:-len(".jsonl")])
+    work = tempfile.mkdtemp(prefix="import-", dir=os.path.join(store, ".morph-import"))
+    try:
+        trace_path, run_path = os.path.join(work, "trace.json"), os.path.join(work, "run.json")
+        with open(trace_path, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(blob)
+        trace_hash = morph(binary, store, ["hash-object", trace_path])
+        run = {"type": "run", "pipeline": pipeline, "commit": None,
+               "environment": {"model": stats["model"] or "unknown", "version": "1.0", "toolchain": {},
+                               "parameters": {"cwd": cwd, "session_id": session, "archive_key": key,
+                                              "input_tokens": stats["tokens_in"], "output_tokens": stats["tokens_out"]}},
+               "input_state_hash": "0" * 64, "output_artifacts": [], "metrics": {}, "trace": trace_hash,
+               "agent": {"id": "claude-code-archive", "version": "1.0", "policy": None}}
+        with open(run_path, "w") as fh:
+            json.dump(run, fh)
+        run_hash = morph(binary, store, ["session", "import", run_path, "--trace", trace_path])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {"key": key, "size": size, "state": "imported", "sha256": file_sha(path), "run": run_hash,
+            "events": len(events) + 1, "lines": stats["lines"], "unparsed": stats["unparsed"]}
+
+
+def free_gb(path):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize / float(1 << 30)
+
+
+def lock(store):
+    os.makedirs(os.path.join(store, ".morph-import"), exist_ok=True)
+    fh = open(os.path.join(store, ".morph-import", "lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            fh.close()
+            return None
+        sys.stderr.write("morph-import: this folder cannot lock (%s); going on without one\n" % e)
+    return fh
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("verb", choices=("run", "status"))
+    ap.add_argument("--limit", type=int, default=0, help="at most this many sessions (0: all)")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--archive", default=ARCHIVE)
+    ap.add_argument("--store", default=STORE)
+    args = ap.parse_args(argv)
+    if not os.path.isdir(args.archive):
+        sys.stderr.write("morph-import: no archive at %s (bin/session-archive makes it)\n" % args.archive)
+        return 2
+    manifest = Manifest(args.store)
+    todo, waiting, done, skipped = plan(args.archive, manifest, time.time(), SETTLE_HOURS)
+    if args.verb == "status" or args.dry_run:
+        print("in the store: %d sessions, %d skipped as too large" % (done, skipped))
+        print("to import: %d (%d new, %d that grew since their import)" % (
+            len(todo), sum(t[3] == "new" for t in todo), sum(t[3] == "grew" for t in todo)))
+        print("not quiet for %g hours yet: %d" % (SETTLE_HOURS, len(waiting)))
+        if args.dry_run:
+            for key, _, size, why in todo[: args.limit or 20]:
+                print("  would import (%s, %d KB): %s" % (why, size >> 10, key))
+        return 0
+    if not os.path.isdir(os.path.join(args.store, ".morph")):
+        sys.stderr.write("morph-import: %s is not a Morph store. Make it once: mkdir -p %s && cd %s && morph init\n" % (
+            args.store, args.store, args.store))
+        return 2
+    binary = find_morph()
+    if not binary:
+        sys.stderr.write("morph-import: no morph binary (MORPH_BIN, ~/.local/bin/morph, or PATH)\n")
+        return 2
+    held = lock(args.store)
+    if held is None:
+        print("morph-import: another run holds the lock; nothing done")
+        return 3
+    imported = failed = too_big = 0
+    try:
+        pipeline = morph(binary, args.store, ["pipeline", "identity-hash"])
+        for key, path, size, _ in todo[: args.limit or None]:
+            if free_gb(args.store) < FLOOR_GB:
+                print("morph-import: stopped: under %g GB free at %s. Nothing was removed." % (FLOOR_GB, args.store))
+                break
+            try:
+                row = import_one(binary, args.store, key, path, size, pipeline, int(MAX_MB * (1 << 20)))
+            except Stop as e:
+                failed += 1
+                sys.stderr.write("morph-import: %s: %s\n" % (key, e))
+                if failed >= 5 and not imported:
+                    sys.stderr.write("morph-import: five failures and no success; stopping\n")
+                    break
+                continue
+            except OSError as e:
+                failed += 1
+                sys.stderr.write("morph-import: %s: %s\n" % (key, e))
+                continue
+            row["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            manifest.add(row)
+            imported += row["state"] == "imported"
+            too_big += row["state"] == "skipped"
+    except Stop as e:
+        sys.stderr.write("morph-import: %s\n" % e)
+        return 2
+    finally:
+        held.close()
+    left = max(0, len(todo) - imported - too_big - failed)
+    print("imported %d, skipped %d as too large, failed %d, left for a later run %d, still settling %d" % (
+        imported, too_big, failed, left, len(waiting)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

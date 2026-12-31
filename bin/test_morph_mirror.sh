@@ -10,7 +10,7 @@ check() { # desc, actual-condition already evaluated via $?
   if [ "$1" -eq 0 ]; then printf 'ok   — %s\n' "$2"; else printf 'FAIL — %s\n' "$2"; fails=$((fails+1)); fi
 }
 
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/claude-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 # A fake `morph` that appends its args to $RECORD, on an isolated bin dir.

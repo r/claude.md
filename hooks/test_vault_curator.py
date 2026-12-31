@@ -69,14 +69,20 @@ class ArgvContract(unittest.TestCase):
             self.assertNotIn(bad, self.joined,
                              "curator must never run with a permission bypass")
 
-    def test_tools_scoped_to_exactly_read_digest_and_vault_write(self):
+    def test_tools_scoped_to_exactly_read_digest(self):
         i = self.argv.index("--allowedTools")
-        tools = self.argv[i + 1:i + 3]
-        self.assertEqual(tools[0], "Read({})".format(self.digest))
-        self.assertEqual(tools[1], "Bash({} *)".format(vc.VAULT_WRITE))
-        # nothing broader than those two
+        self.assertEqual(self.argv[i + 1:], ["Read({})".format(self.digest)],
+                         "one tool, one file, and it is the last thing on the command line")
+        # no shell at all: a note body is data, and the runner writes it
+        self.assertNotIn("Bash", self.joined)
         self.assertNotIn("Edit", self.joined)
         self.assertNotIn("Write(", self.joined)
+
+    def test_the_prompt_asks_for_json_and_names_no_command(self):
+        prompt = self.argv[self.argv.index("-p") + 1]
+        self.assertIn("one JSON", prompt)
+        self.assertIn("reply with []", prompt)
+        self.assertNotIn(str(vc.VAULT_WRITE), prompt, "the model is never told to run the writer")
 
     def test_cheap_model_and_hard_timeout(self):
         self.assertEqual(self.argv[0], "timeout")
@@ -135,7 +141,7 @@ class RenderEvent(unittest.TestCase):
 
     def test_permission_denials_are_read_off_the_result_event(self):
         """Verbatim shape from a real `claude -p --output-format stream-json`
-        denial (2026-07-31). Note subtype "success" and is_error False:
+        denial (host-b, 2026-07-31). Note subtype "success" and is_error False:
         the RUN succeeded, only the work did not. Anything keyed off is_error
         alone would call this a clean run."""
         row = {
@@ -144,13 +150,13 @@ class RenderEvent(unittest.TestCase):
             "permission_denials": [{
                 "tool_name": "Bash",
                 "tool_use_id": "toolu_01V6RmiH4EquaeRMGcUSXKT3",
-                "tool_input": {"command": "/home/user/.claude/bin/vault-write --type note --title probe",
+                "tool_input": {"command": "/home/me/.claude/bin/vault-write --type note --title probe",
                                "description": "Run vault-write command"},
             }],
         }
         self.assertEqual(len(vc._result_denials(row)), 1)
         rendered = vc.render_event(row)
-        self.assertEqual(rendered, ["  DENIED: Bash /home/user/.claude/bin/vault-write --type note --title probe"])
+        self.assertEqual(rendered, ["  DENIED: Bash /home/me/.claude/bin/vault-write --type note --title probe"])
 
     def test_result_without_denials_is_quiet(self):
         row = {"type": "result", "subtype": "success", "is_error": False, "result": "ok"}
@@ -175,93 +181,187 @@ class RenderEvent(unittest.TestCase):
                     {"type": "assistant", "message": {"content": [None, 7]}}):
             self.assertIsInstance(vc.render_event(row), list)
 
-    def test_counts_only_vault_write_calls_as_attempts(self):
+    def test_failed_tool_results_are_counted(self):
         read = {"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/d.md"}}]}}
-        self.assertEqual(vc._event_counts(read), (0, 0))
-        write = {"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "name": "Bash", "input": {"command": "{} --type note".format(vc.VAULT_WRITE)}}]}}
-        self.assertEqual(vc._event_counts(write), (1, 0))
+        self.assertEqual(vc._failed_results(read), 0)
+        failed = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "is_error": True, "content": "denied"}, {"type": "tool_result", "content": "fine"}]}}
+        self.assertEqual(vc._failed_results(failed), 1)
+        self.assertEqual(vc._failed_results({"type": "user", "message": {"content": "nope"}}), 0)
+
+
+NOTE = {"type": "pattern", "domain": "software", "title": "A lock file beats a pid check",
+        "project": "tally", "key": "", "confidence": "high", "body": "Use `flock`.\nIt survives a crash."}
+
+
+class ParseNotes(unittest.TestCase):
+    """What the model returns is input. Every field is checked before a write."""
+
+    def test_an_array_of_notes(self):
+        notes, refused = vc.parse_notes(json.dumps([NOTE]))
+        self.assertEqual(notes, [NOTE])
+        self.assertEqual(refused, [])
+
+    def test_empty_array_is_an_honest_nothing(self):
+        self.assertEqual(vc.parse_notes("[]"), ([], []))
+
+    def test_prose_is_not_an_array(self):
+        self.assertEqual(vc.parse_notes("Nothing durable here."), (None, []))
+        self.assertEqual(vc.parse_notes(""), (None, []))
+
+    def test_a_code_fence_and_a_sentence_around_the_array_are_tolerated(self):
+        notes, _ = vc.parse_notes("Here you go:\n```json\n" + json.dumps([NOTE]) + "\n```\n")
+        self.assertEqual(notes, [NOTE])
+
+    def test_broken_json_is_reported_not_guessed(self):
+        notes, refused = vc.parse_notes('[{"type": "note", "title": "cut off')
+        self.assertIsNone(notes)
+        notes, refused = vc.parse_notes('[{"type": "note",, }]')
+        self.assertIsNone(notes)
+        self.assertIn("not valid JSON", refused[0])
+
+    def test_each_bad_field_refuses_that_note_only(self):
+        bad = [dict(NOTE, type="memo"), dict(NOTE, domain="home"), dict(NOTE, confidence="certain"),
+               dict(NOTE, title="two\nlines"), dict(NOTE, title=""), dict(NOTE, body="  "),
+               dict(NOTE, key="bare-kebab-key"), dict(NOTE, project="two words"), "a string", dict(NOTE, title="x" * 201)]
+        notes, refused = vc.parse_notes(json.dumps(bad + [NOTE]))
+        self.assertEqual(notes, [NOTE])
+        self.assertEqual(len(refused), len(bad))
+
+    def test_missing_confidence_project_and_key_get_safe_defaults(self):
+        item = {k: v for k, v in NOTE.items() if k not in ("confidence", "key", "project")}
+        notes, refused = vc.parse_notes(json.dumps([item]))
+        self.assertEqual(refused, [])
+        self.assertEqual((notes[0]["confidence"], notes[0]["key"], notes[0]["project"]), ("medium", "", ""),
+                         "an unstated confidence routes to review, never to high")
+
+    def test_a_key_needs_the_writer_s_routing_prefix(self):
+        """vault-write refuses a bare key; the old prompt asked for exactly that."""
+        notes, refused = vc.parse_notes(json.dumps([dict(NOTE, key="project:tally"), dict(NOTE, key="network:port-map")]))
+        self.assertEqual([n["key"] for n in notes], ["project:tally", "network:port-map"])
+        self.assertEqual(refused, [])
+
+    def test_a_pile_is_cut_at_the_limit(self):
+        notes, refused = vc.parse_notes(json.dumps([NOTE] * (vc.MAX_NOTES + 3)))
+        self.assertEqual(len(notes), vc.MAX_NOTES)
+        self.assertIn("over the limit", refused[0])
+
+
+FAKE_WRITER = r"""#!/usr/bin/env python3
+import json, os, sys, pathlib
+q = pathlib.Path(os.environ["FAKE_QUEUE"])
+if os.environ.get("FAKE_WRITER_FAILS"):
+    print("queue is read-only"); sys.exit(1)
+body = sys.stdin.read()
+n = len(list(q.glob("*.md")))
+(q / ("n%d.md" % n)).write_text(body)
+(q / ("n%d.argv" % n)).write_text(json.dumps(sys.argv[1:]))
+print("queued n%d.md" % n)
+"""
 
 
 class Reconciliation(unittest.TestCase):
-    """The defect this fixes: the model says it wrote notes, nothing did, and
-    no one compares the claim to the queue."""
+    """The model proposes notes; the runner writes them and compares the count to
+    the queue. The defects this guards: a reply that claims notes nothing wrote,
+    and a note body that a command line could not carry."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         (self.tmp / "sent").mkdir()
-        self.p = mock.patch.object(vc, "QUEUE_DIR", self.tmp)
-        self.p.start()
+        self.writer = self.tmp / "fake-vault-write"
+        self.writer.write_text(FAKE_WRITER)
+        self.writer.chmod(0o755)
+        self.patches = [mock.patch.object(vc, "QUEUE_DIR", self.tmp), mock.patch.object(vc, "VAULT_WRITE", self.writer),
+                        mock.patch.dict(os.environ, {"FAKE_QUEUE": str(self.tmp)})]
+        for p in self.patches:
+            p.start()
 
     def tearDown(self):
-        self.p.stop()
+        for p in self.patches:
+            p.stop()
 
-    def _run(self, stream_rows, notes_written=0):
-        """Fake `claude` as a python one-liner that prints the given stream rows
-        and drops `notes_written` files into the queue, so the reconciliation is
-        exercised against a real directory rather than a mock."""
-        script = (
-            "import json,sys,pathlib\n"
-            "rows = json.loads(sys.argv[1])\n"
-            "q = pathlib.Path(sys.argv[2])\n"
-            "[print(json.dumps(r), flush=True) for r in rows]\n"
-            "[ (q / ('n%d.md' % i)).write_text('x') for i in range(int(sys.argv[3])) ]\n"
-        )
-        argv = [sys.executable, "-c", script, json.dumps(stream_rows), str(self.tmp), str(notes_written)]
+    def _run(self, stream_rows):
+        """A fake `claude`: a python one-liner that prints the given stream rows."""
+        script = "import json,sys\n[print(json.dumps(r), flush=True) for r in json.loads(sys.argv[1])]\n"
         out = io.StringIO()
         with mock.patch.object(sys, "stdout", out):
-            vc.run_curator(argv)
+            vc.run_curator([sys.executable, "-c", script, json.dumps(stream_rows)])
         return out.getvalue()
 
-    def test_success_reports_the_actual_count(self):
-        rows = [{"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "name": "Bash", "input": {"command": "{} --type note".format(vc.VAULT_WRITE)}}]}}]
-        out = self._run(rows, notes_written=2)
-        self.assertIn("curator: OK - 2 note(s) reached the queue", out)
+    @staticmethod
+    def _result(text, **extra):
+        return dict({"type": "result", "subtype": "success", "is_error": False, "result": text}, **extra)
 
-    def test_claimed_but_wrote_nothing_is_called_out(self):
-        rows = [
-            {"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "name": "Bash", "input": {"command": "{} --type note".format(vc.VAULT_WRITE)}}]}},
-            {"type": "user", "message": {"content": [
-                {"type": "tool_result", "is_error": True, "content": "permission denied"}]}},
-            {"type": "assistant", "message": {"content": [
-                {"type": "text", "text": "Done. Three durable patterns enqueued to the vault."}]}},
-        ]
-        out = self._run(rows, notes_written=0)
+    def test_notes_are_written_and_counted(self):
+        second = dict(NOTE, title="Second", key="project:second")
+        out = self._run([self._result(json.dumps([NOTE, second]))])
+        self.assertIn("curator: OK - 2 note(s) reached the queue (2 note(s) returned, 0 failed", out)
+        self.assertIn("WROTE: A lock file beats a pid check [software/pattern] high", out)
+
+    def test_a_body_with_a_backtick_and_a_newline_arrives_whole(self):
+        """The 13 lost notes: the body was inside a shell command, and the permission
+        parser refused it. On stdin there is nothing to parse."""
+        body = "Run `git status` first.\nThen $(nothing) happens; \"quotes\" and 'more'.\n\n```sh\nls\n```"
+        out = self._run([self._result(json.dumps([dict(NOTE, body=body)]))])
+        self.assertIn("curator: OK - 1 note(s)", out)
+        self.assertEqual((self.tmp / "n0.md").read_text(), body)
+
+    def test_fields_go_as_single_arguments_and_the_body_never_does(self):
+        tricky = dict(NOTE, title="--body is a flag; so is --type", key="service:n8n")
+        self._run([self._result(json.dumps([tricky]))])
+        argv = json.loads((self.tmp / "n0.argv").read_text())
+        self.assertEqual(argv, ["--type=pattern", "--domain=software", "--title=--body is a flag; so is --type", "--confidence=high",
+                                "--project=tally", "--key=service:n8n"])
+        self.assertFalse(any(NOTE["body"] in a for a in argv), "the body is on stdin only")
+
+    def test_a_failed_write_is_called_out(self):
+        with mock.patch.dict(os.environ, {"FAKE_WRITER_FAILS": "1"}):
+            out = self._run([
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Three durable patterns."}]}},
+                self._result(json.dumps([NOTE])),
+            ])
+        self.assertIn("FAILED: A lock file beats a pid check", out)
+        self.assertIn("queue is read-only", out, "the writer's own words must appear, not just the verdict")
         self.assertIn("WROTE NOTHING", out)
-        self.assertIn("1 vault-write attempt(s)", out)
-        self.assertIn("FAILED: permission denied", out,
-                      "the denial itself must appear, not just the verdict")
-        # the model's false claim is still logged -- but no longer the last word
+        self.assertIn("1 write(s) failed", out)
         self.assertLess(out.index("Three durable patterns"), out.index("WROTE NOTHING"))
 
-    def test_denial_is_named_as_the_cause(self):
-        """The 2026-07-31 03:06 failure, replayed: three notes claimed, every
-        call denied, queue untouched, run reports success."""
-        rows = [
-            {"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "name": "Bash", "input": {"command": "{} --type pattern".format(vc.VAULT_WRITE)}}]}},
-            {"type": "user", "message": {"content": [
-                {"type": "tool_result", "is_error": True, "content": "Permission to use Bash has been denied"}]}},
-            {"type": "assistant", "message": {"content": [
-                {"type": "text", "text": "Done. Three durable patterns enqueued to the vault."}]}},
-            {"type": "result", "subtype": "success", "is_error": False, "result": "Done.",
-             "permission_denials": [{"tool_name": "Bash",
-                                     "tool_input": {"command": "{} --type pattern".format(vc.VAULT_WRITE)}}]},
-        ]
-        out = self._run(rows, notes_written=0)
+    def test_a_denied_read_is_named_as_the_cause(self):
+        """A run whose only tool call was denied still reports success. The denial
+        list on the result row is what tells the truth (shape verified live, 2026-07-31)."""
+        out = self._run([self._result("I could not read the digest.",
+                                      permission_denials=[{"tool_name": "Read", "tool_input": {"file_path": "/tmp/d.md"}}])])
         self.assertIn("WROTE NOTHING", out)
         self.assertIn("DENIED by the permission system", out)
-        self.assertIn("DENIED: Bash", out)
+        self.assertIn("DENIED: Read", out)
 
-    def test_honest_abstention_is_not_an_error(self):
-        rows = [{"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "Nothing durable here."}]}}]
-        out = self._run(rows, notes_written=0)
-        self.assertIn("nothing durable - no notes attempted", out)
+    def test_refused_notes_are_listed_and_the_good_one_is_still_written(self):
+        out = self._run([self._result(json.dumps([dict(NOTE, type="memo"), NOTE]))])
+        self.assertIn("REFUSED: note 1: type 'memo'", out)
+        self.assertIn("curator: OK - 1 note(s) reached the queue", out)
+
+    def test_only_refused_notes_is_not_a_quiet_nothing(self):
+        out = self._run([self._result(json.dumps([dict(NOTE, domain="home")]))])
+        self.assertIn("WROTE NOTHING", out)
+        self.assertIn("1 note(s) refused", out)
+
+    def test_an_empty_array_is_an_honest_nothing(self):
+        out = self._run([self._result("[]")])
+        self.assertIn("nothing durable - no notes returned", out)
         self.assertNotIn("WROTE NOTHING", out)
+
+    def test_an_abstention_in_prose_is_told_apart(self):
+        out = self._run([{"type": "assistant", "message": {"content": [{"type": "text", "text": "Nothing durable here."}]}}])
+        self.assertIn("NO NOTES - the reply held no JSON array", out)
+        self.assertNotIn("nothing durable -", out)
+
+    def test_the_final_result_wins_over_earlier_prose(self):
+        out = self._run([
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Let me read [the digest] first."}]}},
+            self._result(json.dumps([NOTE])),
+        ])
+        self.assertIn("curator: OK - 1 note(s)", out)
 
     def test_broken_invocation_is_distinguished_from_honest_abstention(self):
         """Both write zero notes; only the log can tell them apart, and that is
@@ -286,6 +386,12 @@ class Reconciliation(unittest.TestCase):
         with mock.patch.object(sys, "stdout", out):
             vc.run_curator(["/nonexistent/binary-xyz"])
         self.assertIn("could not start", out.getvalue())
+
+    def test_a_missing_writer_fails_the_note_and_says_so(self):
+        with mock.patch.object(vc, "VAULT_WRITE", self.tmp / "gone"):
+            out = self._run([self._result(json.dumps([NOTE]))])
+        self.assertIn("FAILED:", out)
+        self.assertIn("WROTE NOTHING", out)
 
 
 class Digest(unittest.TestCase):
@@ -398,11 +504,10 @@ class MainFlow(unittest.TestCase):
         self._run(_rows_working(10), session_id="dup")
         self.assertEqual(len(self.spawned), 1, "Stop fires every turn; act at most once")
 
-    def test_disabled_falls_back_to_nudge(self):
+    def test_disabled_is_silent(self):
         out = self._run(_rows_working(10), env={vc.ENABLE_ENV: "0"})
         self.assertEqual(self.spawned, [])
-        self.assertIn("systemMessage", out)
-        self.assertIn("vault", out.lower())
+        self.assertEqual(out, "", "switched off means nothing at all: the reminder is retired")
 
     def test_prunes_stale_digests_but_keeps_fresh(self):
         vc.LOG_DIR.mkdir(parents=True, exist_ok=True)

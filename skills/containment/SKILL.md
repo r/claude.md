@@ -1,14 +1,19 @@
+---
+name: containment
+description: Working inside a sandboxed (contained) session. Load when something fails with "Operation not permitted", "Read-only file system" or "No such file" for a path that exists outside; when git or ssh is refused; or when a task needs a secret the sandbox withholds, or a command only the owner can run.
+---
+
 # Containment — when a session runs inside a sandbox
 
-Load this when you are **inside a contained session** and something fails with "Operation not
-permitted", "Read-only file system", or "No such file" for a path that exists outside; when
-git or ssh is refused; or when a task needs a secret the sandbox withholds (a signing key, a
-token). The sandbox this is written for is [corral](https://github.com/r/corral), which sets
-`ZNUC_CONTAINED` inside; another sandbox with the same shape (a writable project, a gateway
-for the outside, policy on the machine) reads the same way.
+The sandbox this is written for is [corral](https://github.com/r/corral), which sets
+`ZNUC_CONTAINED` inside; another sandbox with the same shape (a writable project, a gateway for the
+outside, policy on the machine) reads the same way. corral's own `docs/agent-guide.md` is the
+authoritative page; this is the summary that travels with the Claude config.
 
-corral's own `docs/agent-guide.md` is the authoritative page; this is the summary that travels
-with the Claude config.
+## First
+- A refusal inside the sandbox is the policy at work, not a broken machine. Never route around one.
+- Ask for everything the task will need in one message, up front.
+- A secret never comes in. A task that needs one is an action the owner approves.
 
 ## What is true
 

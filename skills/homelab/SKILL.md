@@ -1,9 +1,19 @@
-# Infrastructure / ops — TEMPLATE
+---
+name: homelab
+description: TEMPLATE, fill it in. Your own infrastructure, the hosts and how they connect, and the safe-change protocol. Load BEFORE any ssh, Docker, compose, systemd, NFS, storage, DNS or reverse-proxy work on a machine you run, and before you propose a change to one.
+---
 
-> Copy this to `infra.md` and fill in your own hosts and topology. Load it whenever the work touches
-> live infrastructure — a server over SSH, Docker, networking, storage, DNS. The **safe-change
-> protocol** below is the reusable heart of it and needs almost no customization; the host map is
-> yours to write. **Never put credentials in this file — reference where they live.**
+# Your infrastructure — TEMPLATE
+
+> Fill in your own hosts and topology; the installer never overwrites this file once you have
+> changed it. The safe-change protocol below needs almost no change. **Never put credentials in
+> this file: say where they live.**
+
+## First
+- Say which host you are on before any command that changes something.
+- Inspect the current state before a change that is hard to reverse, and say it back.
+- A change to live infrastructure goes through the safe-change protocol below, one reviewed step
+  at a time. It is prepared, backed up and queued; it never runs in a loop.
 
 ## Hosts (fill in your own)
 
@@ -38,7 +48,7 @@ reach here either.
 4. **No unattended flips.** If something is meant to be reviewed "in a week," set it up so it's inert
    until you come back — never a timer that changes behavior or fills a disk on its own.
 5. **Say which host you're on** before any mutating command. (The `session_start` hook and status
-   line help; the `/whereami` command confirms on demand.)
+   line help; `hostname` confirms.)
 6. **Prefer supported config integrations over hacks;** never defeat protections (cert pinning, 2FA).
 7. **For a non-trivial change, get a fresh-eyes pre-flight review** — delegate to the
    **infra-reviewer** agent. It checks blast radius, reversibility, host-correctness, and the
@@ -46,7 +56,7 @@ reach here either.
 
 ## Why infra never loops
 
-The autonomy slider (see `loops.md`) runs *hot* for software because rollback is `git reset` and a
+The autonomy slider (see the `loops` skill) runs *hot* for software because rollback is `git reset` and a
 gate catches regressions. Infra is the **cold** end: its "checker" is production, and a bad step can
 take down DNS, the network, or storage for everyone. So infra changes go through this protocol —
 one reviewed, reversible, observe-first step at a time — and are **never** put in an autonomous loop.

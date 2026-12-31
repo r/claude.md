@@ -4,8 +4,8 @@
 Writes a single Obsidian-style note into the local queue (~/.claude/vault-queue).
 That is ALL it does, and that is the point: capture is a plain file write with no
 daemon, no network, and no localhost port involved, so it succeeds identically on
-a server and on a laptop in an airport with no wifi. bin/vault-spooler.py drains the
-queue to the vault's inbox whenever the vault is reachable; the vault agent normalizes from there
+host-a and on a laptop in an airport with no wifi. bin/vault-spooler.py drains the
+queue to the personal agent's inbox whenever the vault is reachable; the personal agent normalizes from there
 into the typed folders. She stays the only writer of canonical vault files.
 
 The queued file IS the note — plain markdown with YAML frontmatter — so the queue
@@ -14,7 +14,7 @@ stays readable with `cat` while you are offline and waiting for it to drain.
 Idempotency, stated precisely: the filename is `{timestamp_ns}-{content_hash}.md`.
 Because the timestamp is in there, enqueuing the same fact twice DOES produce two
 queue files and two inbox objects — this does not deduplicate at the semantic
-level, and the normalizer should dedup on the `id:` frontmatter field when normalizing.
+level, and the personal agent should dedup on the `id:` frontmatter field when normalizing.
 What the hash does buy is crash safety: re-delivering a GIVEN queue file always
 PUTs to the same name, so the spooler's at-least-once delivery overwrites rather
 than duplicating. That is the property the spooler depends on.
@@ -60,21 +60,21 @@ CONFIDENCE = ["high", "medium", "low"]
 # Which half of the vault this belongs to. Required and never guessed: the two
 # halves are different kinds of knowledge, and the obvious heuristics all misfile.
 # "key starts with project:" looks like a software signal until you notice that
-# infra is itself managed in repos — an infra config repo is a project: key describing
+# infra is itself managed in repos — host-b-docker is a project: key describing
 # pure infra. A wrong default files things silently; a required flag does not.
 DOMAINS = ["infra", "software"]
 
 # The prefixes the vault's router actually dispatches on. A key without one of
 # these is not a routing near-miss -- it is unroutable by construction, and the
-# note lands in the vault's review queue where it sits until a human reads it.
-# 29 notes had accumulated that way before this check existed, every one of them
-# because a caller passed --key with a bare slug.
+# note lands in Review Queue where it sits until a human reads it. 29 notes had
+# accumulated that way by 2026-09-21, every one of them because a caller passed
+# --key with a bare slug.
 #
-# The trap is that the normalizer derives a key with an explicit --key taking
-# precedence FIRST, ahead of --project and --host. So passing --key does not
-# refine the derived key, it REPLACES it -- and a bare one silently discards the
-# prefix that --project/--host would have produced. Same reasoning as DOMAINS
-# above: a wrong default files things silently, a required shape does not.
+# The trap is that `derive_key` in the processor takes an explicit key FIRST,
+# ahead of --project and --host. So passing --key does not refine the derived
+# key, it REPLACES it -- and a bare one silently discards the prefix that
+# --project/--host would have produced. Same reasoning as DOMAINS above: a
+# wrong default files things silently, a required shape does not.
 KEY_PREFIXES = ("host:", "service:", "network:", "project:", "audit:")
 
 # Refuse to enqueue past this; the spooler enforces the same cap. Unlike the OTel
@@ -125,7 +125,7 @@ def main(argv: List[str]) -> int:
                 ("host:" + args.host) if args.host else "")
         ap.error(
             "--key {!r} has no routing prefix, so the note would be unroutable and "
-            "would sit in the vault's review queue.\n"
+            "would sit in the vault's Review Queue.\n"
             "  Use one of: {}\n"
             "  Omitting --key derives {!r} from --project/--host, which is usually "
             "what you want.\n"

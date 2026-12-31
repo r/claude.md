@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression test: no hook may take .git/index.lock in your repos.
+# Regression test: no hook may take .git/index.lock in the owner's repos.
 #
 # Why this exists: `git status` looks read-only but rewrites the index to cache
 # refreshed stat info, holding .git/index.lock while it does. The statusline and
@@ -13,11 +13,11 @@
 # dies. Checking "did a lock get left behind" instead would be a race, and would
 # pass by luck on a fast machine.
 #
-# Synthetic scratch repo, no network, never touches a real repo of yours.
+# Synthetic scratch repo, no network, never touches a real repo of his.
 set -u
 
 HOOKS="$(cd "$(dirname "$0")" && pwd)"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/claude-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 pass=0; fail=0
@@ -44,7 +44,7 @@ stale() { # bump tracked mtimes past the index's own
   local r="$1"
   sleep 1.1
   touch "$r"/f*.txt "$r/README.md"
-  rm -f "$r/.git/index.lock" "$r/.git/.doc_drift_nudged"
+  rm -f "$r/.git/index.lock"
 }
 
 index_hash() { md5sum "$1/.git/index" | cut -d' ' -f1; }
@@ -102,9 +102,6 @@ assert_lock_free "statusline.sh" "$REPO" \
 
 assert_lock_free "session_start.sh" "$REPO" \
   "printf '{}' | '$HOOKS/session_start.sh'"
-
-assert_lock_free "doc_drift.sh" "$REPO" \
-  "printf '{}' | '$HOOKS/doc_drift.sh'"
 
 assert_lock_free "checkpoint.py" "$REPO" \
   "printf '{\"session_id\":\"lock-test\",\"hook_event_name\":\"Stop\",\"cwd\":\"$REPO\"}' | CLAUDE_CHECKPOINT_DIR='$TMP/checkpoints' python3 '$HOOKS/checkpoint.py'"

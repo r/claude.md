@@ -1,14 +1,18 @@
+---
+name: voice
+description: TEMPLATE, fill it in. Your writing voice, by medium. Load BEFORE drafting, rewriting or editing any prose that goes out under your name (an essay, a post, a memo, an email), and to judge a draft.
+---
+
 # Your writing voice — TEMPLATE
 
-> Copy this to `voice.md` and make it yours. It's the artifact the **editor** agent reads and that
-> `knowledge-work.md` points to, so an AI can draft and critique in *your* voice instead of the
-> flat, hedgy house style every model defaults to. Load it whenever the work is prose.
+> Make it yours; the installer never overwrites this file once you have changed it. It is what the
+> **editor** agent reads, so an AI can draft and critique in *your* voice instead of the flat,
+> hedgy house style every model defaults to.
 >
-> **How to fill it well:** don't write it from scratch by memory. Point an agent at 10–20 things
-> you've actually written (posts, emails, memos — a folder, some URLs, or your sent-mail via an
-> agent that can reach it) and ask it to derive this profile: tone by medium, sentence rhythm, the
-> words you reach for and the ones you avoid, how you open and close, your taboos. Then edit what it
-> gives you. The examples below are illustrative placeholders — replace every one.
+> **How to fill it well:** don't write it from memory. Point an agent at 10–20 things you have
+> actually written (posts, emails, memos) and ask it to derive this profile: tone by medium,
+> sentence rhythm, the words you reach for and the ones you avoid, how you open and close, your
+> taboos. Then edit what it gives you. The examples below are placeholders: replace every one.
 
 ## First rule: medium before everything
 

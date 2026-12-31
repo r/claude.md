@@ -5,7 +5,7 @@
 set +e
 
 # Kill switch -- CLAUDE_HOOKS_OFF=<id>[,<id>...] or =all silences this hook.
-# Full rationale, and why guardrail.py has none, is in doc_drift.sh.
+# Full rationale, and why guardrail.py has none, is in session_start.sh.
 _hoff=",${CLAUDE_HOOKS_OFF:-},"; _hoff=${_hoff// /}
 case "$_hoff" in *,all,*|*,py_autoformat,*) exit 0 ;; esac
 
@@ -35,8 +35,15 @@ else exit 0; fi
 # second one has to word-split into three argv entries. Quoting it looks tidier
 # and silently breaks the uv path, which is the only path on a machine that has
 # uv but no standalone ruff -- i.e. most of them.
+#
+# `timeout` is GNU: a Mac may have none, and Homebrew's is `gtimeout`. With
+# neither, ruff runs unbounded. Calling `timeout` by name made the whole hook a
+# no-op on such a machine, in silence.
+if command -v timeout >/dev/null 2>&1; then BOUND="timeout 30"
+elif command -v gtimeout >/dev/null 2>&1; then BOUND="gtimeout 30"
+else BOUND=""; fi
 # shellcheck disable=SC2086
-timeout 30 $RUFF format "$file"    >/dev/null 2>&1
+$BOUND $RUFF format "$file"    >/dev/null 2>&1
 # shellcheck disable=SC2086
-timeout 30 $RUFF check --fix "$file" >/dev/null 2>&1
+$BOUND $RUFF check --fix "$file" >/dev/null 2>&1
 exit 0

@@ -11,7 +11,7 @@ Read the machine-written state **first** — it records what was actually happen
 3. **Open tasks.** Check `~/.claude/tasks/<session-id>/*.json` for the session ids you found above — durable per-session todo state, including what was `in_progress` when things stopped.
 4. **Other machines.** Checkpoints are local to wherever `~/.claude` lives. If `~/.claude/bin/otel-query check` passes, `otel-query sessions --since 3d` shows which projects and hosts saw turns recently, which can surface a session in this project that ran somewhere else. Read-only; skip silently if it isn't configured.
 5. Search your memory for notes about this project or host.
-6. Read the repo's continuity docs if present: `RUNBOOK.md`, `TRANSITION.md`, `MIGRATION.md`, `IMPLEMENTATION_PLAN.md`, `docs/STATUS.md`, recent plan files. If a `LEDGER.md` exists, read its tail — it records what was recently *tried* and kept/reverted, which often explains the current state better than the diff does. If a `NEEDS-APPROVAL.md` exists and is non-empty, say so — something is waiting on you.
+6. Read the repo's continuity docs if present: `STATUS.md` or `docs/STATUS.md` (what `/save` writes), `RUNBOOK.md`, `TRANSITION.md`, `MIGRATION.md`, `IMPLEMENTATION_PLAN.md`, recent plan files. If a `LEDGER.md` exists, read its tail — it records what was recently *tried* and kept/reverted, which often explains the current state better than the diff does. If a `NEEDS-APPROVAL.md` exists and is non-empty, say so — something is waiting on the owner.
 7. If it's a git repo, check recent history and the working-tree status.
 
 Where the machine state and the docs disagree, trust the machine state for *what happened* and the docs for *what was intended*, and say that they disagree.
