@@ -19,7 +19,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE / "session-archive"
@@ -119,6 +119,24 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(sa.destination(str(base), "a/b/c.jsonl") == str(base / "a" / "b" / "c.jsonl"), "a plain path")
     ok(oct((base / "a").stat().st_mode & 0o777) == "0o700", "folders it makes are private")
 
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = pathlib.Path(tmp)
+    src = home / ".codex" / "sessions" / "2026"
+    src.mkdir(parents=True)
+    (src / "rollout-id.jsonl").write_bytes(b"synthetic prompt")
+    (src / "other.jsonl").write_bytes(b"no")
+    (src / "rollout-link.jsonl").symlink_to(src / "other.jsonl")
+    arch = home / "archive"
+    env = dict(HOME=tmp, PATH=os.environ["PATH"], SESSION_ARCHIVE_DIR=str(arch),
+               SESSION_ARCHIVE_HOST="box", SESSION_ARCHIVE_MIN_FREE_GB="0")
+    ok(run(["init", str(arch)], env).returncode == 0, "test archive")
+    ok(run(["sweep"], env).returncode == 0 and not tree(arch / "box"), "Codex is opt-in")
+    ok(run(["sweep", "--codex"], env).returncode == 0, "include Codex")
+    ok(tree(arch / "box") == {"codex/2026/rollout-id.jsonl": b"synthetic prompt"}, "only regular rollouts")
+    ok(run(["verify", "--codex"], env).returncode == 0, "Codex verifies")
+    (src / "rollout-id.jsonl").write_bytes(b"changed")
+    ok(run(["verify", "--codex"], env).returncode == 1, "Codex mismatch detected")
 
 # --- the servers: a local sweep ---------------------------------------------------
 
@@ -403,6 +421,17 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(b"1 extended" in out.stderr and (there / "one.jsonl").read_bytes() == one.read_bytes(), out.stderr)
     ok(superseded(server) == [], "an extension sets nothing aside")
     ok(run(["verify", "--remote"], env).returncode == 0, "verify against the server")
+    ok(run(["verify", "--remote"], dict(env, SESSION_ARCHIVE_TO="")).returncode == 2,
+       "a missing destination cannot pass as a local verify")
+    local = home / ".codex/sessions/rollout-laptop.jsonl"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"local prompt")
+    explicit = dict(env, CODEX_HOME=str(home / ".codex"))
+    target = server / "lap/codex/rollout-laptop.jsonl"
+    ok(run(["push"], explicit).returncode == 0 and not target.exists(), "a normal push omits Codex")
+    ok(run(["push", "--codex"], explicit).returncode == 0 and target.read_bytes() == local.read_bytes(),
+       "explicit Codex archive push")
+    ok(run(["verify", "--remote", "--codex"], explicit).returncode == 0, "verify Codex copy")
 
     # Rewritten on the laptop: the server refuses the tail, gets the whole file, keeps both.
     old = one.read_bytes()

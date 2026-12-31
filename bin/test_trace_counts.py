@@ -122,4 +122,44 @@ for text, want in (("no, the other file", True), ("still broken on my phone", Tr
                    ("what does this do?", False)):
     ok(bool(tc.REDO.search(text)) is want, "%r reads as a correction: %s" % (text, want))
 
+# --- the disk line: free space of a store that must stay inside a quota ---------------------
+class _St:
+    def __init__(self, blocks: int, avail: int) -> None:
+        self.f_blocks, self.f_bavail, self.f_frsize = blocks, avail, 4096
+
+
+def _statvfs(table: dict):
+    def fn(path: str) -> _St:
+        if path not in table:
+            raise FileNotFoundError(path)
+        return table[path]
+    return fn
+
+
+G = 1024 ** 3 // 4096
+with tempfile.TemporaryDirectory() as d:
+    f = os.path.join(d, "disks")
+    with open(f, "w", encoding="utf-8") as fh:
+        fh.write("# a comment\n\n/data/a  the telemetry store (8G quota)\n/data/gone  not on this machine  # why\n/data/bare\n")
+    disks = tc.read_disks(f)
+    ok(disks == [["/data/a", "the telemetry store (8G quota)"], ["/data/gone", "not on this machine"], ["/data/bare", "/data/bare"]],
+       "the file gives a path and a label per line, without comments: %r" % disks)
+    ok(tc.read_disks(os.path.join(d, "none")) == [], "no file means no disks")
+    fake = _statvfs({"/data/a": _St(8 * G, 6 * G), "/data/bare": _St(8 * G, 1 * G), "/data/zero": _St(0, 0)})
+    lines = tc.disk_lines(disks, [], fake)
+    ok(lines == ["disk  the telemetry store (8G quota): 6.0G free of 8.0G (75% free)",
+                 "disk  /data/bare: 1.0G free of 8.0G (12% free)  LOW: under 25% free"],
+       "a roomy disk is plain, a nearly full one says LOW, a path that is not here is skipped: %r" % lines)
+    ok(tc.disk_lines([], ["/data/gone", "/data/zero"], fake) == ["disk  /data/gone: not found on this machine", "disk  /data/zero: not found on this machine"],
+       "a path given by hand that is not here is reported, not skipped")
+    ok(tc.disk_lines([["/data/a", "x"]], [], _statvfs({"/data/a": _St(8 * G, 2 * G)})) == ["disk  x: 2.0G free of 8.0G (25% free)"],
+       "exactly 25% free is not LOW")
+    run = subprocess.run([sys.executable, str(HERE / "trace-counts"), "--root", d, "--disk", d, "--disk", os.path.join(d, "nope")],
+                         capture_output=True, text=True)
+    out = run.stdout.splitlines()
+    ok(run.returncode == 0 and any(line.startswith("disk  %s: " % d) and "free of" in line for line in out), "--disk prints a real disk's line: %r" % out)
+    ok("disk  %s: not found on this machine" % os.path.join(d, "nope") in out, "--disk says when the path is not here")
+    run = subprocess.run([sys.executable, str(HERE / "trace-counts"), "--root", d, "--disk", d, "--json"], capture_output=True, text=True)
+    ok(run.returncode == 0 and isinstance(json.loads(run.stdout), dict) and "disk" not in run.stdout, "--json stays rows only")
+
 print("ok — %d trace-counts checks passed" % checks)

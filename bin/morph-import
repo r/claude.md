@@ -11,7 +11,10 @@ store and run this again: the whole history comes back from the archive.
     morph-import run --dry-run       # say what would be imported; write nothing
     morph-import status              # imported, waiting, skipped
 
-It repairs what the Stop hook (hooks/morph-global-stop.sh) gets wrong:
+Codex rollouts from session-archive --codex use response items as the
+canonical conversation. Other records become markers. The archive keeps originals.
+
+For Claude it repairs what the Stop hook (hooks/morph-global-stop.sh) gets wrong:
   - nothing is cut: every message, command and result goes in whole (the hook cuts at 2,000);
   - a session is one run, imported once it has been quiet for six hours (the hook stores a
     session again on every turn);
@@ -44,7 +47,7 @@ import tempfile
 import time
 
 HOME = os.path.expanduser("~")
-ARCHIVE = os.environ.get("SESSION_ARCHIVE", os.path.join(HOME, "claude-archive"))
+ARCHIVE = os.environ.get("SESSION_ARCHIVE") or os.environ.get("SESSION_ARCHIVE_DIR") or os.path.join(HOME, "claude-archive")
 STORE = os.environ.get("MORPH_IMPORT_STORE", os.path.join(HOME, "claude-archive-morph"))
 FLOOR_GB = float(os.environ.get("MORPH_IMPORT_FLOOR_GB", "20"))
 MAX_MB = float(os.environ.get("MORPH_IMPORT_MAX_MB", "256"))
@@ -78,7 +81,8 @@ def sources(archive):
         for n in sorted(names):
             if n.endswith(".jsonl") and ".superseded-" not in n and n not in ("waived.jsonl", "denials.jsonl"):
                 p = os.path.join(dirpath, n)
-                out.append((os.path.relpath(p, archive), p))
+                if os.path.isfile(p) and not os.path.islink(p):
+                    out.append((os.path.relpath(p, archive), p))
     return out
 
 
@@ -120,6 +124,49 @@ def tool_event(part):
     return kind, payload
 
 
+def codex_event(rec, stats):
+    """Map rollout response items once. UI notifications repeat messages and calls.
+
+    The raw archive is complete. Keep private context and internal records out of
+    the derived timeline, including the repeated item_completed payloads.
+    """
+    kind = rec.get("type")
+    data = rec.get("payload")
+    if not isinstance(data, dict):
+        data = {}
+    sub = data.get("type")
+    note = ("note", {"text": str(kind), "record_type": str(kind)})
+    if kind == "session_meta":
+        stats["agent"] = "codex"
+        stats["session"] = data.get("session_id") or data.get("id")
+        stats["cwd"] = data.get("cwd")
+    elif kind == "turn_context":
+        stats["model"] = data.get("model") or stats["model"]
+        stats["turn"] = data.get("turn_id")
+    elif kind == "token_usage_record":
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            stats["tokens_in"] += int(usage.get("input_tokens") or 0)
+            stats["tokens_out"] += int(usage.get("output_tokens") or 0)
+            return "note", {"text": "usage", "usage": usage}
+    elif kind == "event_msg":
+        if sub == "token_count":
+            info = data.get("info")
+            if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+                stats["total"] = info["total_token_usage"]
+        return "note", {"text": str(sub), "record_type": str(sub)}
+    elif kind == "response_item":
+        if sub == "message" and data.get("role") in ("user", "assistant"):
+            return data["role"], {"text": text_of(data.get("content")), "phase": data.get("phase")}
+        if sub in ("function_call", "custom_tool_call"):
+            args = text_of(data.get("arguments") if sub == "function_call" else data.get("input"))
+            return "tool_call", {"text": args, "name": data.get("name"), "input": args,
+                                 "tool_use_id": data.get("call_id")}
+        if sub in ("function_call_output", "custom_tool_call_output"):
+            return "tool_result", {"text": text_of(data.get("output")), "tool_use_id": data.get("call_id")}
+    return note
+
+
 def events_of(path, fallback_ts):
     """One transcript -> a list of events. Every line of the file becomes at least one event."""
     events, last_ts, stats = [], fallback_ts, {"lines": 0, "unparsed": 0, "notes": 0, "tokens_in": 0, "tokens_out": 0, "model": ""}
@@ -127,6 +174,7 @@ def events_of(path, fallback_ts):
     def add(kind, payload, ts):
         events.append({"id": "evt_%d" % len(events), "seq": len(events), "ts": ts, "kind": kind, "payload": payload})
 
+    usage_per_message = {}
     with open(path, errors="replace") as fh:
         for line in fh:
             line = line.rstrip("\n")
@@ -145,6 +193,14 @@ def events_of(path, fallback_ts):
             last_ts = ts
             msg = rec.get("message") if isinstance(rec.get("message"), dict) else None
             rtype = rec.get("type")
+            if stats.get("agent") == "codex" or rtype in ("session_meta", "response_item"):
+                stats["agent"] = "codex"
+                kind, payload = codex_event(rec, stats)
+                payload["meta"] = {"sessionId": stats.get("session"), "cwd": stats.get("cwd"),
+                                   "turn_id": stats.get("turn")}
+                stats["notes"] += kind == "note"
+                add(kind, payload, ts)
+                continue
             if rtype not in ("user", "assistant") or msg is None:
                 stats["notes"] += 1
                 add("note", {"text": json.dumps(rec, ensure_ascii=False), "record_type": str(rtype)}, ts)
@@ -153,8 +209,11 @@ def events_of(path, fallback_ts):
             usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
             if usage:
                 meta["usage"] = usage
-                stats["tokens_in"] += int(usage.get("input_tokens") or 0)
-                stats["tokens_out"] += int(usage.get("output_tokens") or 0)
+                # Claude may split a single API reply into several lines with repeated usage.
+                key = msg.get("id") or rec.get("requestId") or stats["lines"]
+                old_in, old_out = usage_per_message.get(key, (0, 0))
+                usage_per_message[key] = (max(old_in, int(usage.get("input_tokens") or 0)),
+                                          max(old_out, int(usage.get("output_tokens") or 0)))
             if msg.get("model"):
                 meta["model"] = msg["model"]
                 stats["model"] = stats["model"] or str(msg["model"])
@@ -185,6 +244,12 @@ def events_of(path, fallback_ts):
             extra = rec.get("toolUseResult")
             if extra is not None and len(events) > first:
                 events[-1]["payload"]["tool_use_result"] = extra
+    for inputs, outputs in usage_per_message.values():
+        stats["tokens_in"] += inputs
+        stats["tokens_out"] += outputs
+    if stats.get("total") and not (stats["tokens_in"] or stats["tokens_out"]):
+        stats["tokens_in"] = int(stats["total"].get("input_tokens") or 0)
+        stats["tokens_out"] = int(stats["total"].get("output_tokens") or 0)
     return events, stats
 
 
@@ -222,7 +287,9 @@ def plan(archive, manifest, now, settle_hours):
         except OSError:
             continue
         row = manifest.rows.get(key)
-        if row and row.get("size") == st.st_size:
+        if (row and row.get("size") == st.st_size
+                and (row.get("mtime_ns") == st.st_mtime_ns or
+                     (row.get("sha256") and row["sha256"] == file_sha(path)))):
             done += row.get("state") == "imported"
             skipped += row.get("state") == "skipped"
             continue
@@ -237,15 +304,21 @@ def morph(binary, store, args):
     try:
         r = subprocess.run([binary] + args, cwd=store, capture_output=True, text=True, timeout=MORPH_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError) as e:
-        raise Stop("morph %s did not finish: %s" % (args[0], e))
+        raise Stop("morph %s did not finish: %s" % (args[0], e)) from e
     if r.returncode != 0:
-        raise Stop("morph %s failed: %s" % (" ".join(args[:2]), (r.stderr or r.stdout).strip()[:300]))
+        raise Stop("morph %s failed (exit %s)" % (args[0], r.returncode))
     return r.stdout.strip()
 
 
 def import_one(binary, store, key, path, size, pipeline, max_bytes):
-    mtime = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.stat(path).st_mtime))
+    info = os.stat(path)
+    if info.st_size != size:
+        raise Stop("session changed during planning, retry on the next run")
+    mtime = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(info.st_mtime))
     events, stats = events_of(path, mtime)
+    digest = file_sha(path)
+    if os.stat(path).st_mtime_ns != info.st_mtime_ns:
+        raise Stop("session changed during import, retry on the next run")
     parts = key.split(os.sep)
     marker = {"id": "evt_source", "seq": 0, "ts": events[0]["ts"] if events else mtime, "kind": "note",
               "payload": {"text": "archived session %s" % key, "archive_key": key, "host": parts[0] if parts else ""}}
@@ -254,7 +327,7 @@ def import_one(binary, store, key, path, size, pipeline, max_bytes):
     trace = {"type": "trace", "events": [marker] + events}
     blob = json.dumps(trace, ensure_ascii=False, separators=(",", ":"))
     if len(blob.encode("utf-8", "replace")) > max_bytes:
-        return {"key": key, "size": size, "state": "skipped", "why": "its trace is %d MB, over the limit" % (len(blob) >> 20)}
+        return {"key": key, "size": size, "state": "skipped", "mtime_ns": info.st_mtime_ns, "why": "its trace is %d MB, over the limit" % (len(blob) >> 20)}
     cwd = next((e["payload"]["meta"].get("cwd") for e in events if isinstance(e["payload"].get("meta"), dict) and e["payload"]["meta"].get("cwd")), "")
     session = next((e["payload"]["meta"].get("sessionId") for e in events if isinstance(e["payload"].get("meta"), dict) and e["payload"]["meta"].get("sessionId")),
                    os.path.basename(path)[:-len(".jsonl")])
@@ -269,13 +342,13 @@ def import_one(binary, store, key, path, size, pipeline, max_bytes):
                                "parameters": {"cwd": cwd, "session_id": session, "archive_key": key,
                                               "input_tokens": stats["tokens_in"], "output_tokens": stats["tokens_out"]}},
                "input_state_hash": "0" * 64, "output_artifacts": [], "metrics": {}, "trace": trace_hash,
-               "agent": {"id": "claude-code-archive", "version": "1.0", "policy": None}}
+               "agent": {"id": stats.get("agent", "claude-code") + "-archive", "version": "1.0", "policy": None}}
         with open(run_path, "w") as fh:
             json.dump(run, fh)
         run_hash = morph(binary, store, ["session", "import", run_path, "--trace", trace_path])
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return {"key": key, "size": size, "state": "imported", "sha256": file_sha(path), "run": run_hash,
+    return {"key": key, "size": size, "state": "imported", "sha256": digest, "mtime_ns": info.st_mtime_ns, "run": run_hash,
             "events": len(events) + 1, "lines": stats["lines"], "unparsed": stats["unparsed"]}
 
 
@@ -286,7 +359,7 @@ def free_gb(path):
 
 def lock(store):
     os.makedirs(os.path.join(store, ".morph-import"), exist_ok=True)
-    fh = open(os.path.join(store, ".morph-import", "lock"), "w")
+    fh = os.fdopen(os.open(os.path.join(store, ".morph-import", "lock"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
@@ -298,6 +371,7 @@ def lock(store):
 
 
 def main(argv=None):
+    os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("verb", choices=("run", "status"))
     ap.add_argument("--limit", type=int, default=0, help="at most this many sessions (0: all)")
@@ -308,9 +382,8 @@ def main(argv=None):
     if not os.path.isdir(args.archive):
         sys.stderr.write("morph-import: no archive at %s (bin/session-archive makes it)\n" % args.archive)
         return 2
-    manifest = Manifest(args.store)
-    todo, waiting, done, skipped = plan(args.archive, manifest, time.time(), SETTLE_HOURS)
     if args.verb == "status" or args.dry_run:
+        todo, waiting, done, skipped = plan(args.archive, Manifest(args.store), time.time(), SETTLE_HOURS)
         print("in the store: %d sessions, %d skipped as too large" % (done, skipped))
         print("to import: %d (%d new, %d that grew since their import)" % (
             len(todo), sum(t[3] == "new" for t in todo), sum(t[3] == "grew" for t in todo)))
@@ -333,6 +406,8 @@ def main(argv=None):
         return 3
     imported = failed = too_big = 0
     try:
+        manifest = Manifest(args.store)
+        todo, waiting, done, skipped = plan(args.archive, manifest, time.time(), SETTLE_HOURS)
         pipeline = morph(binary, args.store, ["pipeline", "identity-hash"])
         for key, path, size, _ in todo[: args.limit or None]:
             if free_gb(args.store) < FLOOR_GB:

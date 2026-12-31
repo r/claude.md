@@ -10,6 +10,7 @@ No text leaves: only counts, skill names and week labels. It changes nothing.
     trace-counts --weeks 26
     trace-counts --json
     trace-counts --root DIR      # repeatable; default ~/.claude/projects and ~/.rota/profiles/*/projects
+    trace-counts --disk DIR      # repeatable; also report the free space of the disk DIR is on
 
 What each column counts, for sessions a person typed into (the CLI), unless said:
 
@@ -26,6 +27,11 @@ What each column counts, for sessions a person typed into (the CLI), unless said
   findings    findings those reviews reported through ReportFindings
   notchk      replies that end with a "Not checked:" line (the done gate's footer)
   compact     compactions
+
+Under the table, one line for each disk named in `trace-counts.disks` (beside `bin/`; a line is
+a path, then a label) or given with --disk: free space, and LOW under 25% free. A path from the
+file that is not on this machine is skipped. It is how a store that must stay inside a quota is
+watched: the size is read each time the counts are. --json does not carry it.
 
 Read them as trends over weeks, never as scores. "redo" is a word match: it misses a polite
 correction and counts a "no" that answers a question. A week's row moves with how much he worked.
@@ -51,6 +57,8 @@ REDO = re.compile(
     re.I)
 REVERT = re.compile(r"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:revert\b|reset\s+--hard|checkout\s+(?:\S+\s+)?--\s|restore\s)")
 REVIEW_SKILLS = ("code-review", "security-review")
+DISKS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "trace-counts.disks")
+LOW_FREE = 0.25
 COLUMNS = ("prompts", "calls/p50", "calls/p90", "run-max", "asks", "prompted", "refused", "redo",
            "reverts", "reviews", "findings", "notchk", "compact")
 
@@ -256,11 +264,47 @@ def table(rows: "Dict[str, Dict[str, object]]") -> str:
     return "\n".join(lines)
 
 
+def read_disks(path: str) -> List[List[str]]:
+    """[path, label] for each line of the file. No file means no disks."""
+    out: List[List[str]] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split("#", 1)[0].split(None, 1)
+                if parts:
+                    out.append([parts[0], parts[1].strip() if len(parts) > 1 else parts[0]])
+    except OSError:
+        pass
+    return out
+
+
+def disk_lines(disks: List[List[str]], named: List[str], statvfs=os.statvfs) -> List[str]:
+    """One line per disk. A path from the file that is not here is skipped; one given by hand is reported."""
+    lines = []
+    for path, label, by_hand in [(p, l, False) for p, l in disks] + [(p, p, True) for p in named]:
+        try:
+            st = statvfs(path)
+            total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        except OSError:
+            total = free = 0
+        if total <= 0:
+            if by_hand:
+                lines.append("disk  %s: not found on this machine" % label)
+            continue
+        gib = 1024.0 ** 3
+        line = "disk  %s: %.1fG free of %.1fG (%d%% free)" % (label, free / gib, total / gib, 100 * free // total)
+        if free < LOW_FREE * total:
+            line += "  LOW: under %d%% free" % (LOW_FREE * 100)
+        lines.append(line)
+    return lines
+
+
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(prog="trace-counts", description=__doc__.split("\n")[0])
     ap.add_argument("--weeks", type=int, default=8)
     ap.add_argument("--root", action="append", default=[])
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--disk", action="append", default=[])
     args = ap.parse_args(argv)
     rows = collect(args.root, max(1, args.weeks))
     if args.json:
@@ -274,6 +318,8 @@ def main(argv: List[str]) -> int:
                 skills[name] += n
         if skills:
             print("skills loaded in the period: " + ", ".join("%s %d" % kv for kv in sorted(skills.items(), key=lambda kv: -kv[1])))
+        for line in disk_lines(read_disks(DISKS_FILE), args.disk):
+            print(line)
     return 0
 
 

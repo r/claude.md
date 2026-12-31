@@ -17,7 +17,6 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

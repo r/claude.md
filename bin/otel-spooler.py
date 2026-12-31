@@ -3,7 +3,7 @@
 
 Point Claude Code (or any OTLP/HTTP client) at this on localhost. It accepts the
 export, writes the RAW bytes to a spool dir, and returns 200 immediately — so the
-client never blocks and never loses data when the real backend is unreachable
+client need not wait for a temporarily unreachable backend
 (host down, or laptop offline). A background thread replays spooled requests to the
 real upstream (bearer token + TLS); on success it deletes them, on failure it keeps
 them and retries. That's the "buffer while offline, bulk-upload on reconnect".
@@ -27,11 +27,13 @@ Stdlib only. Config via env (all optional except the upstream):
 If SPOOL_UPSTREAM is unset, it still accepts + spools (useful to prove capture),
 but nothing drains — set it to forward.
 """
+import http.client
 import json
 import os
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -51,7 +53,11 @@ TIMEOUT = float(os.environ.get("SPOOL_TIMEOUT", "10"))
 MAX_BYTES = int(os.environ.get("SPOOL_MAX_BYTES", str(200_000_000)))
 
 DEAD_DIR = SPOOL_DIR / "dead"
-_seq_lock = threading.Lock()
+PATHS = {"/v1/logs", "/v1/metrics", "/v1/traces"}
+MAX_REQUEST = 32 * 1024 * 1024
+_queue_lock = threading.Lock()
+_received = {path: 0 for path in PATHS}
+_forwarded = _received.copy()
 _seq = 0
 
 
@@ -62,9 +68,8 @@ def log(msg):
 
 def _next_seq():
     global _seq
-    with _seq_lock:
-        _seq += 1
-        return _seq
+    _seq += 1
+    return _seq
 
 
 def _ssl_ctx():
@@ -77,58 +82,75 @@ def _ssl_ctx():
     return None
 
 
-def spool_bytes():
-    total = 0
-    for f in SPOOL_DIR.glob("*.spool"):
-        try:
-            total += f.stat().st_size
-        except OSError:
-            pass
-    return total
-
-
 def enforce_cap():
-    """Drop oldest spool files if over the size cap (bounded disk — never fill it)."""
-    files = sorted(SPOOL_DIR.glob("*.spool"))
-    total = spool_bytes()
-    while total > MAX_BYTES and files:
-        victim = files.pop(0)
+    """Charge dead letters to the same cap. Evict those before pending exports."""
+    sizes = {}
+    for folder in (DEAD_DIR, SPOOL_DIR):
+        for path in sorted(folder.glob("*.spool")):
+            try:
+                sizes[path] = path.stat().st_size
+            except FileNotFoundError:
+                pass  # the flusher already sent it
+    total = sum(sizes.values())
+    for victim, size in sizes.items():
+        if total <= MAX_BYTES:
+            break
+        victim.unlink(missing_ok=True)
+        total -= size
+        log(f"spool over cap; evicted {victim.name}")
+
+
+def write_spool(path, content_type, body, encoding=""):
+    meta = json.dumps({"path": path, "content_type": content_type,
+                       "content_encoding": encoding}).encode()
+    if 4 + len(meta) + len(body) > MAX_BYTES:
+        raise ValueError("request exceeds spool capacity")
+    with _queue_lock:
+        name = f"{time.time_ns():020d}-{_next_seq():06d}.spool"
+        fd, tmp = tempfile.mkstemp(dir=SPOOL_DIR, prefix="batch-", suffix=".tmp")
         try:
-            total -= victim.stat().st_size
-            victim.unlink()
-            log(f"spool over cap; dropped oldest {victim.name}")
-        except OSError:
-            pass
-
-
-def write_spool(path, content_type, body):
-    ts_ns = time.time_ns()
-    name = f"{ts_ns:020d}-{_next_seq():06d}.spool"
-    meta = json.dumps({"path": path, "content_type": content_type}).encode()
-    tmp = SPOOL_DIR / (name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(struct.pack(">I", len(meta)))
-        f.write(meta)
-        f.write(body)
-    tmp.rename(SPOOL_DIR / name)  # atomic; flusher only picks *.spool
-    enforce_cap()
+            with os.fdopen(fd, "wb") as f:
+                f.write(struct.pack(">I", len(meta)))
+                f.write(meta)
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, SPOOL_DIR / name)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        enforce_cap()
+        _received[path] += 1
 
 
 def read_spool(f):
-    with open(f, "rb") as fh:
+    with os.fdopen(os.open(f, os.O_RDONLY | os.O_NOFOLLOW), "rb") as fh:
         (mlen,) = struct.unpack(">I", fh.read(4))
+        if mlen > 8192:
+            raise ValueError("oversized metadata")
         meta = json.loads(fh.read(mlen))
-        body = fh.read()
+        body = fh.read(MAX_REQUEST + 1)
+        if len(body) > MAX_REQUEST:
+            raise ValueError("oversized batch")
     return meta, body
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward authorization or request bodies to another URL
 
 
 def forward(meta, body):
     url = UPSTREAM + meta["path"]
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", meta.get("content_type") or "application/x-protobuf")
+    if meta.get("content_encoding"):
+        req.add_header("Content-Encoding", meta["content_encoding"])
     if TOKEN:
         req.add_header("Authorization", f"Bearer {TOKEN}")
-    urllib.request.urlopen(req, timeout=TIMEOUT, context=_ssl_ctx())
+    client = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=_ssl_ctx()))
+    with client.open(req, timeout=TIMEOUT) as response:
+        if response.status != 200:
+            raise OSError("unexpected OTLP response")
 
 
 def flusher():
@@ -143,65 +165,107 @@ def flusher():
         for f in files:
             try:
                 meta, body = read_spool(f)
-            except (OSError, ValueError, struct.error):
-                continue  # half-written / corrupt; skip this cycle
-            try:
+                if not isinstance(meta, dict) or meta.get("path") not in PATHS:
+                    raise ValueError("invalid request metadata")
                 forward(meta, body)
                 f.unlink(missing_ok=True)
+                _forwarded[meta["path"]] += 1
                 sent += 1
+                continue
+            except FileNotFoundError:
+                if f.exists():
+                    break  # e.g. missing CA
+                continue
             except urllib.error.HTTPError as e:
-                if 400 <= e.code < 500:
-                    DEAD_DIR.mkdir(parents=True, exist_ok=True)
-                    f.rename(DEAD_DIR / f.name)  # poison payload; don't wedge the queue
-                    log(f"upstream {e.code} on {f.name} -> moved to dead/")
-                else:
-                    break  # 5xx: transient, retry next cycle
-            except (urllib.error.URLError, OSError, ssl.SSLError):
-                break  # offline / host down: stop, keep everything, retry next cycle
+                e.close()
+                if e.code in (429, 502, 503, 504):
+                    log(f"upstream {e.code}, keeping queue")
+                    break
+                reason = f"upstream {e.code}"
+            except (TypeError, ValueError, struct.error):
+                reason = "invalid spool record"
+            except (http.client.HTTPException, OSError):
+                break
+            try:
+                with _queue_lock:
+                    DEAD_DIR.mkdir(mode=0o700, exist_ok=True)
+                    f.rename(DEAD_DIR / f.name)
+                    log(f"{reason} on {f.name} -> moved to dead/")
+            except OSError:
+                log("could not quarantine batch")
+                break
         if sent:
             log(f"forwarded {sent} spooled request(s)")
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        if not self.path.startswith("/v1/"):
-            self.send_response(404)
-            self.end_headers()
-            return
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length else b""
-        ctype = self.headers.get("Content-Type", "application/x-protobuf")
+        if self.path not in PATHS:
+            return self.send_error(404)
+        sizes = self.headers.get_all("Content-Length", [])
+        if len(sizes) != 1 or not sizes[0].isdigit() or len(sizes[0]) > 12 or "Transfer-Encoding" in self.headers:
+            return self.send_error(400)
+        length = int(sizes[0])
+        if length > min(MAX_REQUEST, MAX_BYTES):
+            return self.send_error(413)
+        encoding = self.headers.get("Content-Encoding", "").lower()
+        ctype = self.headers.get_content_type()
+        if encoding not in ("", "gzip") or ctype not in ("application/json", "application/x-protobuf"):
+            return self.send_error(415)
+        self.connection.settimeout(10)
+        body = self.rfile.read(length)
+        if len(body) != length:
+            return self.send_error(400)
         try:
-            write_spool(self.path, ctype, body)
-        except OSError as e:
-            log(f"spool write failed: {e}")
-            self.send_response(500)
-            self.end_headers()
-            return
-        # Empty 200 = OTLP success; client is unblocked regardless of upstream state.
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-protobuf")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+            write_spool(self.path, ctype, body, encoding)
+        except ValueError:
+            return self.send_error(413)
+        except OSError:
+            log("spool write failed")
+            return self.send_error(503)
+        self.reply(ctype, b"{}" if ctype == "application/json" else b"")
 
-    def do_GET(self):  # tiny health endpoint
+    def reply(self, ctype, body):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
         if self.path == "/healthz":
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok\n")
+            self.reply("text/plain", b"ok\n")
+        elif self.path == "/status":
+            self.reply("application/json", json.dumps({
+                "received": _received, "forwarded": _forwarded,
+                "pending": len(list(SPOOL_DIR.glob("*.spool"))),
+                "dead": len(list(DEAD_DIR.glob("*.spool"))),
+                "upstream_configured": bool(UPSTREAM),
+            }).encode())
         else:
-            self.send_response(404)
-            self.end_headers()
+            self.send_error(404)
 
     def log_message(self, *a):
         pass  # quiet; we log our own lines
 
 
+def prepare_spool():
+    SPOOL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if SPOOL_DIR.is_symlink() or DEAD_DIR.is_symlink() or SPOOL_DIR.stat().st_uid != os.getuid():
+        sys.exit("spool directory must be private and owned by the running user")
+    if SPOOL_DIR.stat().st_mode & 0o077:
+        SPOOL_DIR.chmod(0o700)
+    for tmp in SPOOL_DIR.glob("batch-*.tmp"):
+        if time.time() - tmp.stat().st_mtime > 86400:
+            tmp.unlink(missing_ok=True)
+
+
 def main():
-    SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+    os.umask(0o077)
+    prepare_spool()
     threading.Thread(target=flusher, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    log(f"listening on {HOST}:{PORT}, spool={SPOOL_DIR}, upstream={UPSTREAM or '(none)'}")
+    log(f"listening on {HOST}:{PORT}, spool={SPOOL_DIR}, forwarding={bool(UPSTREAM)}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

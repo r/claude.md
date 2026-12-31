@@ -271,14 +271,14 @@ if $WITH_OTEL; then
   # Client side holds NO token and NO CA — the spooler owns those.
   write600 "$CLAUDE_DIR/otel.env" <<EOF
 # Claude Code telemetry -> local spooler. Sourced from your shell rc.
-# These MUST be in the process env at launch: Claude Code's OTel SDK reads them
-# before it applies settings.json's env block, so a settings-only config sends
-# nothing. No token/CA here — the spooler holds them and talks to the backend.
+# Launch settings for all three signals. Credentials belong to the spooler.
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
+export OTEL_TRACES_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative
 EOF
 

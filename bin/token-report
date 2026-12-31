@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Count provider-reported tokens by agent and ISO week. Never print prompts, paths or raw events."""
+import argparse
+import collections
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+def usage_of(client, u):
+    def count(key):
+        n = u.get(key, 0)
+        if type(n) is not int or n < 0:
+            raise ValueError("invalid count")
+        return n
+
+    if "input_tokens" not in u or "output_tokens" not in u:
+        raise ValueError("incomplete usage")
+    n = count("input_tokens")
+    if client == "claude":
+        read, write = count("cache_read_input_tokens"), count("cache_creation_input_tokens")
+        n += read + write  # Claude reports the three input categories separately
+    else:
+        read, write = count("cached_input_tokens"), count("cache_write_input_tokens")
+        # Codex total input already includes cached input. Reasoning is included in output.
+    return n, read, write, count("output_tokens")
+
+
+def timestamp(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc)
+
+
+def collect(roots, since):
+    counts = collections.Counter()
+    seen = {}
+    for root in roots:
+        for path in root.rglob("*.jsonl"):
+            if path.is_symlink() or ".superseded-" in path.name or not path.is_file():
+                continue
+            if path.stat().st_mtime < since.timestamp():
+                continue
+            counts["files"] += 1
+            with path.open(errors="replace") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        kind = row.get("type")
+                        if kind == "assistant":
+                            client, msg = "claude", row.get("message") or {}
+                            ident = msg.get("id") or row.get("requestId")
+                        elif kind == "token_usage_record":
+                            client, msg = "codex", row.get("payload") or {}
+                            ident = msg.get("response_id")
+                        elif kind == "event_msg" and (row.get("payload") or {}).get("type") == "token_count":
+                            counts["codex_cumulative_events_ignored"] += 1
+                            continue
+                        else:
+                            continue
+                        if not msg.get("usage"):
+                            continue
+                        dt = timestamp(row.get("timestamp"))
+                        if dt < since:
+                            continue
+                        if not isinstance(ident, str) or not ident:
+                            counts["missing_id"] += 1
+                            continue
+                        values = usage_of(client, msg["usage"])
+                        key = client, ident
+                        if key in seen:
+                            counts["repeated_records"] += 1
+                            previous = seen[key][1]
+                            if values[0] + values[3] <= previous[0] + previous[3]:
+                                continue
+                        seen[key] = (dt.strftime("%G-W%V"), values)
+                    except (TypeError, AttributeError, ValueError, OverflowError):
+                        counts["malformed"] += 1
+    groups = collections.defaultdict(collections.Counter)
+    for (client, _), (week, (n, read, write, out)) in seen.items():
+        groups[week, client].update(responses=1, input=n, cache_read=read, cache_write=write,
+                                    output=out, total=n + out, large_inputs=int(n >= 50000),
+                                    large_writes=int(write >= 50000))
+    return {"weeks": [dict(stats, week=week, agent=client) for (week, client), stats in sorted(groups.items())],
+            "coverage": dict(counts)}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", type=Path, action="append", help="JSONL tree, repeatable. Replaces defaults.")
+    ap.add_argument("--days", type=int, default=28)
+    args = ap.parse_args()
+    if not 1 <= args.days <= 3650:
+        ap.error("--days must be 1..3650")
+    home = Path.home()
+    roots = args.root or [home / ".claude/projects", Path(os.getenv("CODEX_HOME") or home / ".codex") / "sessions",
+                           *home.glob(".rota/profiles/*/projects")]
+    roots = sorted({p.resolve() for p in roots if p.is_dir()})
+    if not roots:
+        ap.error("no transcript directories")
+    try:
+        print(json.dumps(collect(roots, datetime.now(timezone.utc) - timedelta(days=args.days)), indent=2))
+    except OSError:
+        ap.error("could not read a transcript directory or file")
+
+
+if __name__ == "__main__":
+    main()

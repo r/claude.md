@@ -1,157 +1,161 @@
-# OpenTelemetry — send Claude Code telemetry to your own local backend
+# Agent telemetry and the conversation archive
 
-Claude Code can export all three OTLP signals: **metrics** (cost, tokens, session count, active
-time), **log events** (prompts, tool decisions, api requests/errors), and **traces** — real
-distributed-tracing spans for a turn, so you can see where the wall-clock actually went. This guide
-points it at a backend **you run**, with an optional local **spooler** so nothing is lost when that
-backend is offline (a laptop on the road, or the host being down). Nothing here uploads anywhere you
-don't control.
+**Two records answer different questions.** Native OTLP exports show timing, cost and tool activity.
+A private copy of the client's session files keeps the prompts, replies, commands and results
+that client wrote. Clients can truncate or omit data before writing it. An OTLP batch is neither
+a backup nor proof that a collector retained every span.
 
-This is entirely opt-in. If you don't set the env below, Claude Code exports nothing.
+## Local capture with no service
 
-This is the write half. To read it back from a session (what ran, what was blocked, what it cost),
-see [OTEL-QUERY.md](OTEL-QUERY.md).
+Run from this checkout, or use the installed path under `~/.claude/bin/`.
 
-## 1. Point Claude Code at a collector
+```sh
+bin/agent-capture claude
+bin/agent-capture codex
+bin/agent-capture status
+bin/token-report --days 28
+```
 
-**The telemetry vars must live in the environment Claude Code inherits at launch — not only in
-`settings.json`.** Claude Code's OpenTelemetry SDK reads them from the process environment at startup,
-*before* it applies the `env` block in `settings.json` / `settings.local.json`. Putting them only in
-settings JSON does **not** turn telemetry on: the vars do get set for tool subprocesses (so it *looks*
-configured), but the exporter never starts and no data is sent. Verified on Claude Code 2.1.x with the
-`OTel-OTLP-Exporter-JavaScript` exporter — a settings-only session sends **zero** metrics/logs; the
-same vars exported in the shell export normally. Set them in your **shell**.
+Each launcher starts a capture-only loopback receiver on an ephemeral port and points the
+client's three exporters there for that invocation. It clears inherited OTEL and spooler settings.
+**These launches replace the normal export destination for that process.** Use the normal client
+when it must keep reporting to a shared collector. Managed policy, custom client configuration,
+client flags or a separate app server may override client settings. Check effective settings
+before using sensitive data. The launcher keeps prompt logging off in its own OTLP settings.
+Raw text remains available in the separate transcript archive.
 
-Create `~/.claude/otel.env` from [`otel.env.example`](../otel.env.example) (`chmod 600` — it may hold
-a bearer token):
+On normal exit the launcher prints counts for the three paths and runs a local snapshot.
+The first snapshot also copies earlier sessions. A kill can miss that step. Recover from
+the client's files with `bin/agent-capture snapshot --codex` or omit `--codex` for Claude alone.
+A snapshot reads the default Claude and seat folders plus the selected Codex home. If you use
+other Claude profile directories, set `SESSION_ARCHIVE_ROOTS` with `bin/session-archive` directly.
+The launcher clears those overrides to avoid mixing local and remote archive settings.
 
-```bash
-# ~/.claude/otel.env
+The local directory is **`~/.local/share/agent-capture/`**, owner-only. Keep it off shared drives.
+
+| Directory | Contents | Limit |
+|---|---|---|
+| `otel/` | Private encoded HTTP batches for all three signals | 200 MB across requests, oldest evicted |
+| `archive/` | Original bytes retained across rewrites | Stops at 300 GB per host or under 20 GB free by default |
+| `morph/` | Optional derived index of settled sessions | Import stops under 20 GB free and skips traces over 256 MiB by default |
+
+File permissions are the local boundary. **Raw sessions can contain credentials, personal data,
+code and tool output.** There is no content scrubber or encryption layer in the archive. Never
+commit it, attach it to a support ticket or enable sync casually. Disabling the launcher leaves
+existing records intact. The normal client and its own history settings are independent.
+
+## Morph readback
+
+To add Morph to local snapshots, initialize an empty private store once. Run these from the setup checkout.
+
+```sh
+store="$HOME/.local/share/agent-capture/morph"
+mkdir -p -m 700 "$store"
+morph init --git-init "$store"
+printf '*\n' >> "$store/.git/info/exclude"
+bin/agent-capture snapshot --codex
+bin/agent-capture status
+```
+
+From the store directory, `morph session list` shows imported runs. Only use
+`morph session show --with-trace HASH` in a private terminal. Import waits six hours after
+the last write. An unchanged file is skipped. A resumed or replaced session may produce
+a new version. Use the source path and session ID to correlate with exported telemetry.
+A session ID and a trace ID refer to different things. One session can have many turn traces.
+
+The Codex reader indexes response messages and pairs tool calls and results by call ID.
+It avoids repeating UI notifications. Context and internal records remain in the raw archive.
+Claude's legacy prompt and stop hooks still support an existing `~/.claude/morph-traces` store.
+They truncate at 2,000 characters and can repeat the session per turn. Keep any existing
+capture until its replacement verifies successfully.
+
+For the lower-level tools, use the same directory for both commands.
+
+```sh
+export SESSION_ARCHIVE_DIR="$HOME/.local/share/agent-capture/archive"
+export MORPH_IMPORT_STORE="$HOME/.local/share/agent-capture/morph"
+bin/session-archive verify --codex
+bin/morph-import status
+```
+
+Zero missing and zero different establish matching copies or verified prefixes. A positive
+`behind` count means more bytes arrived. Sweep and verify again once the session is idle.
+An existing remote job does **not** expand to Codex. Only after reviewing its destination and
+access controls, use `session-archive push --codex --to HOST` and
+`session-archive verify --codex --remote --to HOST`. The default launcher never pushes.
+
+## Native exports to an existing receiver
+
+First identify what listens and where it forwards data. Loopback can be a forwarder.
+`bin/agent-capture serve` starts a separate foreground receiver on 127.0.0.1 port 4319
+with no upstream. The templates below target **4318**, the conventional OTLP/HTTP port.
+Change every endpoint to 4319 if you want that foreground receiver.
+
+For Claude, copy the [shell example](../otel.env.example) into a new owner-only file.
+Merge with existing settings when present. Source it in the launching shell.
+The [monitoring reference](https://code.claude.com/docs/en/monitoring-usage) also describes
+managed and user settings. Repository-local configuration is unsuitable for enabling export.
+
+```sh
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
 export OTEL_TRACES_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative
 ```
 
-Each signal has its own exporter switch, and **they are independent** — a config with
-`OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` but no `OTEL_TRACES_EXPORTER` exports metrics and
-logs normally while sending no spans at all. That failure is quiet: the backend is up, data is
-flowing, the traces view is just empty. If you want spans, set the third var.
+Check `/status` and the actual receiver. The tracing selector alone can leave spans disabled.
+Cumulative temporality supports Prometheus receivers that reject delta metrics.
+A typical trace includes an interaction root, model calls, tools, permission waits and hooks.
 
-Source it from your shell startup file so every `claude` you launch inherits it:
+For Codex, merge [the TOML example](codex-otel.toml.example) into the user config
+at `$CODEX_HOME/config.toml` (usually `~/.codex/config.toml`). Keep one `[otel]` table.
+Use the signal-specific paths. Check against the installed version with `codex --strict-config`.
+See [configuration](https://developers.openai.com/codex/config-reference/) and
+[events](https://developers.openai.com/codex/config-advanced/). Some clients can log tool
+arguments, metadata or snippets even when the prompt switch is off. Inspect a synthetic run first.
 
-```bash
-echo '[ -f ~/.claude/otel.env ] && . ~/.claude/otel.env' >> ~/.bashrc   # or ~/.zshrc / ~/.profile
+### Content is a separate decision
+
+| Purpose | Claude environment | Codex user config |
+|---|---|---|
+| Prompt text in telemetry | `OTEL_LOG_USER_PROMPTS=1` | `otel.log_user_prompt = true` |
+| Response text | `OTEL_LOG_ASSISTANT_RESPONSES=1` | `otel.log_agent_responses = true` |
+| Tool details | `OTEL_LOG_TOOL_DETAILS` and `OTEL_LOG_TOOL_CONTENT` | `otel.tool_result.max_bytes` limits logged results |
+
+Claude's response switch can inherit the prompt setting. Set both explicitly for any approved
+content export. Leave raw API bodies off. One export can otherwise include earlier turns,
+tool results and system context. A backend may truncate fields, reject oversized batches or
+expose them to its readers. The defaults here do not opt a machine into remote content export.
+
+## Offline buffering and verification
+
+`bin/otel-spooler.py` accepts OTLP/HTTP on loopback port 4318. With no `SPOOL_UPSTREAM` it
+captures only. Use a **different** `SPOOL_DIR` for forwarding. Never point a forwarder at a
+private capture directory. Protect the token and CA in a mode 0600 environment file.
+Use verified HTTPS for non-local upstreams. See the script header and
+[systemd unit](../bin/otel-spooler.service). Bootstrap installs a separate service copy,
+so replacing the checkout alone does not update a running receiver.
+
+```sh
+curl -fsS http://127.0.0.1:4318/status
 ```
 
-Confirm a fresh shell actually has it (should print `1`):
+1. Record counters. Start the configured client in a disposable project with a unique synthetic
+   prompt, use one harmless tool and exit normally. Wait for exporter shutdown.
+2. Confirm `received` increases for logs, metrics and traces. A zero points to a missing
+   exporter, unsupported client path or overridden destination. A version check produces no turn.
+3. For forwarding, check `forwarded`, `pending` and `dead`. Counters reset at restart.
+   Confirm a matching event and turn trace in the backend via [OTEL-QUERY.md](OTEL-QUERY.md).
+4. Verify the archive and check the same session in the private reader after settling.
 
-```bash
-exec bash -l && echo "$CLAUDE_CODE_ENABLE_TELEMETRY"
-```
-
-Any OTLP/HTTP backend works — e.g. the all-in-one [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm)
-container (OTel Collector + Prometheus + Loki + Grafana) is the lowest-friction local option.
-
-### Gotchas that will otherwise silently drop data
-- **Settings-JSON `env` does not enable telemetry** — see above. Use the shell environment.
-- **`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative`** — Prometheus's OTLP receiver
-  rejects *delta* temporality. Without this, metrics fail to export (logs are unaffected). It's in the
-  template above; keep it.
-- **Private-CA backends need `NODE_EXTRA_CA_CERTS`**, not `OTEL_EXPORTER_OTLP_CERTIFICATE` — Claude
-  Code's exporter won't trust a private CA via the OTLP var alone. If your endpoint uses a private
-  cert, add `export NODE_EXTRA_CA_CERTS=/path/to/your-ca.pem` to `otel.env`.
-- **Auth:** Claude Code sends `OTEL_EXPORTER_OTLP_HEADERS` (e.g.
-  `export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>"`) but does **not** present a client
-  cert (no mTLS from the exporter). Gate a remote endpoint with a bearer token over TLS.
-- **Traces need a trace store**, which metrics and logs don't. Prometheus and Loki won't hold spans;
-  you need Tempo or Jaeger behind the collector. `grafana/otel-lgtm` bundles Tempo, so it works out
-  of the box — but a hand-rolled Prometheus-plus-Loki stack will accept the OTLP POST and drop the
-  spans on the floor.
-
-### What the spans look like
-
-Claude Code emits them under the tracer `com.anthropic.claude_code.tracing`, with `service.name`
-defaulting to `claude-code`:
-
-| Span | What it covers |
-|------|----------------|
-| `claude_code.interaction` | The root span — one user turn, end to end |
-| `claude_code.llm_request` | A single model call |
-| `claude_code.tool` / `.tool.execution` | A tool call, and the execution inside it |
-| `claude_code.tool.blocked_on_user` | Time parked waiting on a permission prompt |
-| `claude_code.subagent.spawn` | A subagent launch |
-| `claude_code.hook` | A hook firing |
-
-That last one is the reason to turn traces on: `blocked_on_user` separates *your* thinking time from
-the machine's, so "that turn took four minutes" resolves into how much was model, how much was tool
-execution, and how much was the turn sitting idle waiting for you to approve something.
-
-Claude Code also honours a `TRACEPARENT` (and `TRACESTATE`) environment variable, so a session
-launched from an outer traced process attaches to that trace instead of starting a new one — useful
-if you drive Claude from CI or a wrapper script that's already instrumented.
-
-## 2. Optional: the offline spooler (`bin/otel-spooler.py`)
-
-Claude Code's exporter has no disk buffer — if the backend is unreachable it drops the data, and it
-can add latency retrying. The spooler is a ~140-line, dependency-free store-and-forward buffer:
-
-```
-Claude Code ──OTLP──▶ otel-spooler (localhost:4318) ──replays──▶ your real backend
-                         │ writes raw bytes to a spool dir, returns 200 instantly
-                         │ retries forever; drains automatically on reconnect
-```
-
-- **Never blocks Claude:** returns `200` immediately; if the spooler isn't running, the localhost
-  export refuses instantly (telemetry skipped, Claude unaffected — fail fast).
-- **Buffers offline, bulk-uploads on reconnect.** Bounded disk (`SPOOL_MAX_BYTES`, default 200 MB,
-  oldest dropped). Dead-letters permanently-rejected (4xx) payloads so one bad batch can't wedge it.
-- It never parses OTLP — replays exact bytes — so metrics, logs, and traces all work.
-
-Point Claude at the spooler by setting `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` in
-`otel.env` (§1) — no token or CA on the client side; the spooler holds those and talks to your backend.
-
-Run it (env-configured):
-
-```bash
-export SPOOL_UPSTREAM=https://otlp.example.com   # your real backend
-export SPOOL_TOKEN=your-bearer-token             # if your backend requires one
-export SPOOL_CA=/path/to/your-ca.pem             # if it uses a private CA
-python3 ~/.claude/bin/otel-spooler.py
-```
-
-As a **systemd user service** (Linux):
-
-```ini
-# ~/.config/systemd/user/otel-spooler.service   (put the SPOOL_* vars in ~/.config/otel-spooler.env)
-[Unit]
-Description=OTLP store-and-forward spooler
-After=network-online.target
-[Service]
-Type=simple
-EnvironmentFile=%h/.config/otel-spooler.env
-ExecStart=/usr/bin/env python3 %h/.claude/bin/otel-spooler.py
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=default.target
-```
-```bash
-systemctl --user daemon-reload && systemctl --user enable --now otel-spooler
-```
-
-On macOS use a `launchd` agent with the same `SPOOL_*` vars in its `EnvironmentVariables`.
-
-All `SPOOL_*` options are documented at the top of `bin/otel-spooler.py`.
-
-## What you get vs. what it can't tell you
-Metrics + structured events give you cost/token/tool/error/latency dashboards. They are **not** a
-verbatim transcript — for that, see the opt-in morph session trace capture in `INSTALL.md`. The two
-are complementary: OTel = the *what/how-much*, morph = the *what-was-said*.
-
-## Disable
-Remove the `source ~/.claude/otel.env` line from your shell startup file (or delete `otel.env`), open
-a fresh shell, and stop the spooler service. Off means off — Claude Code exports nothing.
+The receiver accepts JSON or protobuf, with optional gzip, up to 32 MiB per request.
+It returns success after a local write. It replays the encoded bytes with the original encoding,
+retries connection failures and HTTP 429, 502, 503 and 504, and quarantines permanent failures.
+The [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) defines the retryable statuses.
+The queue cap evicts dead letters before pending traffic. Retry uses a fixed interval.
+HTTP 200 can include partial rejection. The spooler does not decode that response or prove backend
+retention. A lost acknowledgement may cause duplicate delivery.

@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Local agent capture. No forwarding, no credentials and no automatic service installation."""
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+ROOT = Path.home() / ".local/share/agent-capture"
+ARCHIVE = ROOT / "archive"
+STORE = ROOT / "morph"
+SPOOL = ROOT / "otel"
+
+
+
+def snapshot(codex):
+    """Keep the authoritative copy separate from both replaceable readers."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_ARCHIVE", "MORPH_IMPORT"))}
+    if not ARCHIVE.exists():
+        subprocess.run([BIN / "session-archive", "init", ARCHIVE], env=env, check=True)
+    for action in ("sweep", "verify"):
+        cmd = [BIN / "session-archive", action, "--archive", ARCHIVE]
+        if codex:
+            cmd.append("--codex")
+        subprocess.run(cmd, env=env, check=True)
+    if (STORE / ".morph").is_dir():
+        subprocess.run([BIN / "morph-import", "run", "--archive", ARCHIVE, "--store", STORE],
+                       env=env, check=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    cmds = ap.add_subparsers(dest="action", required=True)
+    cmds.add_parser("serve", help="receive local OTLP on port 4319 until interrupted")
+    cmds.add_parser("status", help="show disk counts only")
+    cmds.add_parser("snapshot", help="archive, verify and refresh an existing Morph store").add_argument(
+        "--codex", action="store_true", help="include local Codex rollouts")
+    for client in ("claude", "codex"):
+        cmds.add_parser(client, add_help=False, help="launch with local OTLP and snapshot on exit")
+    args = ap.parse_args(sys.argv[1:2] if sys.argv[1:2] in (["codex"], ["claude"]) else None)
+    if args.action == "status":
+        print(json.dumps({"batches": len(list(SPOOL.glob("*.spool"))),
+                          "archive": ARCHIVE.is_dir(), "morph": (STORE / ".morph").is_dir()}), flush=True)
+        if ARCHIVE.is_dir():
+            return subprocess.call([BIN / "morph-import", "status", "--archive", ARCHIVE, "--store", STORE])
+        return 0
+    previous_mask = os.umask(0o077)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in (ROOT, ARCHIVE, STORE, SPOOL):
+        if path.is_symlink() or (path.exists() and (
+                not path.is_dir() or path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077)):
+            ap.error("capture directories must be private, owned and unlinked")
+    if args.action == "serve":
+        env = {"PATH": os.defpath, "HOME": str(Path.home()), "SPOOL_LISTEN_PORT": "4319",
+               "SPOOL_LISTEN_HOST": "127.0.0.1", "SPOOL_DIR": str(SPOOL)}
+        os.execve(sys.executable, [sys.executable, str(BIN / "otel-spooler.py")], env)
+    if args.action == "snapshot":
+        snapshot(args.codex)
+        return 0
+    # Bind a new loopback port. A pre-existing listener must never receive the new session.
+    for key in list(os.environ):
+        if key.startswith("SPOOL_"):
+            del os.environ[key]
+    os.environ["SPOOL_DIR"] = str(SPOOL)
+    spec = importlib.util.spec_from_file_location("local_otel", str(BIN / "otel-spooler.py"))
+    spool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(spool)
+    del os.environ["SPOOL_DIR"]
+    spool.prepare_spool()
+    server = spool.ThreadingHTTPServer(("127.0.0.1", 0), spool.Handler)
+    endpoint = "http://127.0.0.1:%d" % server.server_port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.umask(previous_mask)
+    client = args.action
+    argv = sys.argv[2:]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
+    if client == "claude":
+        env.update(CLAUDE_CODE_ENABLE_TELEMETRY="1", CLAUDE_CODE_ENHANCED_TELEMETRY_BETA="1",
+                   OTEL_METRICS_EXPORTER="otlp", OTEL_LOGS_EXPORTER="otlp", OTEL_TRACES_EXPORTER="otlp",
+                   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE="cumulative",
+                   OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf")
+    else:
+        flags = []
+        for field, signal in (("exporter", "logs"), ("trace_exporter", "traces"), ("metrics_exporter", "metrics")):
+            target = endpoint + "/v1/" + signal
+            flags.extend(["-c", 'otel.%s={otlp-http={endpoint="%s",protocol="binary",headers={}}}' % (field, target)])
+        argv = flags + ["-c", "otel.log_user_prompt=false", "-c", "otel.log_agent_responses=false",
+                        "-c", "otel.tool_result.max_bytes=0"] + argv
+    try:
+        result = subprocess.call([client] + argv, env=env)
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("Local OTLP batches " + json.dumps(spool._received), file=sys.stderr)
+    if client == "claude" or (Path(env.get("CODEX_HOME") or Path.home() / ".codex") / "sessions").is_dir():
+        snapshot(client == "codex")
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit("agent-capture: %s" % error)

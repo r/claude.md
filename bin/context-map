@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""List instruction sources and wiring without printing instructions, settings or transcripts."""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+PROJECT = {
+    "instructions": ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", "AGENTS.md",
+                     "AGENTS.override.md", "GEMINI.md", ".github/copilot-instructions.md", ".cursorrules"],
+    "scoped": [".github/instructions/**/*.instructions.md", ".cursor/rules/**/*.mdc",
+               ".windsurf/rules/*.md", ".claude/rules/**/*.md"],
+    "discovery": [".agents/skills/*/SKILL.md", ".claude/skills/*/SKILL.md",
+                  ".claude/agents/*.md", ".claude/commands/*.md", ".opencode/agents/*.md"],
+    "config": [".codex/config.toml", ".claude/settings.json", ".claude/settings.local.json",
+               ".mcp.json", "opencode.json"],
+}
+
+
+def inventory(root, project):
+    files, edges, warnings = {}, [], []
+
+    def add(path, kind, base=root, prefix=""):
+        name = prefix + path.relative_to(base).as_posix()
+        if path.is_file():
+            files[name] = {"group": kind, "bytes": path.stat().st_size}
+        else:
+            warnings.append("unresolved " + name)
+        return name
+
+    def edge(source, action, target):
+        edges.append([source, action, target])
+        if target not in files:
+            warnings.append("missing " + target + " from " + source)
+
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        if (root / name).is_file():
+            add(root / name, "instructions")
+    for rule in sorted(root.glob("rules/**/*.md")):
+        scoped = rule.is_file() and re.match(r"\A---\n(?:(?!---\n).)*?^paths:", rule.read_text(), re.S | re.M)
+        add(rule, "scoped" if scoped else "unscoped")
+    for pattern in ("skills/*/SKILL.md", "agents/*.md", "commands/*.md"):
+        for path in sorted(root.glob(pattern)):
+            name = add(path, "discovery")
+            if name in files:
+                match = re.search(r"^description: (.+)$", path.read_text(), re.M)
+                files[name]["description_bytes"] = len(match[1].encode()) if match else 0
+                if pattern.startswith("skills") and (root / "rules" / (path.parent.name + ".md")).is_file():
+                    warnings.append("rule and skill share name " + path.parent.name)
+    if "CLAUDE.md" in files:
+        for skill in re.findall(r"\*\*`([a-z-]+)`\*\*", (root / "CLAUDE.md").read_text()):
+            edge("CLAUDE.md", "routes", "skills/" + skill + "/SKILL.md")
+    for name in list(files):
+        if name.startswith("agents/"):
+            front = (root / name).read_text().split("\n---", 1)[0]
+            preloads = re.search(r"^skills:\n((?:  - .+\n?)+)", front, re.M)
+            if preloads:
+                for skill in re.findall(r"^  - ([\w-]+)", preloads[1], re.M):
+                    edge(name, "preloads", "skills/" + skill + "/SKILL.md")
+    settings = root / "settings.json"
+    if not settings.exists():
+        settings = root / "settings.base.json"
+    if settings.is_file():
+        source = add(settings, "config")
+        cfg = json.loads(settings.read_text())
+        for event, groups in list(cfg.get("hooks", {}).items()) + [("statusLine", [{"hooks": [cfg.get("statusLine", {})]}])]:
+            for group in groups:
+                for hook in group["hooks"]:
+                    for target in re.findall(r"[.]claude/((?:hooks|bin)/[\w./-]+)", hook.get("command", "")):
+                        if ".." in target.split("/"):
+                            warnings.append("unexpected hook path")
+                            continue
+                        if (root / target).is_file():
+                            add(root / target, "executable")
+                        edge(source, event, target)
+    if project:
+        for group, patterns in PROJECT.items():
+            for pattern in patterns:
+                for path in sorted(project.glob(pattern)):
+                    name = add(path, "project_" + group, project, "project/")
+                    if name in files and path.name.startswith("AGENTS") and files[name]["bytes"] > 32768:
+                        warnings.append(name + " exceeds the default Codex project instruction budget")
+    return {"files": files, "edges": sorted(edges), "warnings": sorted(set(warnings))}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent,
+                    help="Claude config tree (default: this installation)")
+    ap.add_argument("--project", type=Path, help="also list this project directory's candidate instructions")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--impact", help="show direct incoming and outgoing edges for a relative file")
+    args = ap.parse_args()
+    if not args.root.is_dir() or (args.project and not args.project.is_dir()):
+        ap.error("directory missing")
+    report = inventory(args.root, args.project)
+    if args.impact:
+        if args.impact not in report["files"]:
+            ap.error("file absent from inventory")
+        report["edges"] = [e for e in report["edges"] if args.impact in (e[0], e[2])]
+        wanted = {args.impact} | {x for a, _, b in report["edges"] for x in (a, b)}
+        report["files"] = {k: v for k, v in report["files"].items() if k in wanted}
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return
+    totals = {}
+    for name, row in report["files"].items():
+        totals[row["group"]] = totals.get(row["group"], 0) + row["bytes"]
+        print("%-22s %7d  %s" % (row["group"], row["bytes"], name))
+    for a, relation, b in report["edges"]:
+        print("%s --%s--> %s" % (a, relation, b))
+    print("Candidate bytes by group (on disk, before deduplication)", json.dumps(totals, sort_keys=True))
+    for issue in report["warnings"]:
+        print("Check", issue)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit("context-map: " + str(error))

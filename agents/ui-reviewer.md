@@ -1,7 +1,7 @@
 ---
 name: ui-reviewer
 description: Reviews a built screen from its captures, in a fresh context, BEFORE the work is called done. Give it the brief, the mode (Operate, Persuade or Read), the paths of the screenshots, and the measure output if there is one. It answers with one verdict word (ship, fix or recapture) and at most eight ordered fixes. Read-only. Use it after any change to a page, a screen, a view or a component; the `ui-craft` skill says when. It judges; the caller fixes.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob
 skills:
   - ui-craft
 ---

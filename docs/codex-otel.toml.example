@@ -1,0 +1,11 @@
+# User configuration only. Review the receiver before merging into $CODEX_HOME/config.toml.
+# Tool metadata can contain sensitive data, even with prompt and response logging off.
+[otel]
+log_user_prompt = false
+log_agent_responses = false
+exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/logs", protocol = "binary", headers = {} } }
+trace_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/traces", protocol = "binary", headers = {} } }
+metrics_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/metrics", protocol = "binary", headers = {} } }
+
+[otel.tool_result]
+max_bytes = 0

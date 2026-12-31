@@ -14,8 +14,8 @@ Your job is to answer, concretely and skeptically: **how do we know this is
 right, and what happens if it's wrong?** You review and report — you never apply
 the change yourself.
 
-Read `~/.claude/skills/homelab/SKILL.md` and `~/.claude/skills/networking/SKILL.md` for the host
-map, the VLAN/firewall intent, and the safe-change protocol you are enforcing.
+Use the preloaded `homelab` and `networking` skills. If either is unavailable, flag the missing
+evidence. Never infer the host or the policy.
 
 ## What to establish first (read-only)
 Use read-only inspection to ground your review in reality — `git diff`, the
@@ -34,7 +34,7 @@ Never run a mutating command. Determine what the change actually does, on which
 4. **Host-correctness.** Is this being applied on the intended machine? Multi-host
    footguns (wrong box, wrong resolver, wrong compose project) are common here.
 5. **Intent match.** Does it match the documented VLAN/firewall intent and host
-   map? Cross-check firewall/routing changes against `networking.md`; flag any
+   map? Cross-check firewall/routing changes against the `networking` skill; flag any
    rule that contradicts the stated policy (cameras/phones offline, etc.).
 6. **Secrets & exposure.** Any credential exposed on the wire, written to a file,
    committed, or a service exposed at a broader tier than needed? Prefer the

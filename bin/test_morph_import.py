@@ -72,7 +72,7 @@ LINES = [
 
 def write_session(path: pathlib.Path, lines: list, age_hours: float = 10, junk: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = "\n".join(json.dumps(l) for l in lines) + "\n"
+    text = "\n".join(json.dumps(item) for item in lines) + "\n"
     if junk:
         text += "this line is not json\n"
     path.write_text(text)
@@ -157,7 +157,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(not any("superseded" in t["events"][0]["payload"]["archive_key"] or "waived" in t["events"][0]["payload"]["archive_key"] for t in traces),
        "superseded copies and the small logs are not sessions")
     ok(os.listdir(store / ".morph-import") in (["imported.jsonl", "lock"], ["lock", "imported.jsonl"]), "no work files are left behind")
-    rows = [json.loads(l) for l in (store / ".morph-import" / "imported.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (store / ".morph-import" / "imported.jsonl").read_text().splitlines()]
     ok(len(rows) == 3 and all(x["state"] == "imported" and len(x["sha256"]) == 64 and x["run"].startswith("run") for x in rows), "the manifest names each import")
 
     calls_before = len((store / "calls.jsonl").read_text().splitlines())
@@ -193,7 +193,7 @@ with tempfile.TemporaryDirectory() as tmp:
     r = run("run", MORPH_IMPORT_FLOOR_GB="1000000")
     ok(r.returncode == 0 and "stopped: under" in r.stdout and "imported 0" in r.stdout, "under the free-space floor it stops and says so\n" + r.stdout)
     r = run("run", FAKE_MORPH_FAIL="1")
-    ok(r.returncode == 1 and "failed 1" in r.stdout and "read-only" in r.stderr, "a Morph error fails that session and the run\n" + r.stdout + r.stderr)
+    ok(r.returncode == 1 and "failed 1" in r.stdout and "exit 1" in r.stderr and "read-only" not in r.stderr, "a Morph error fails that session and the run\n" + r.stdout + r.stderr)
     ok(not any(x.startswith("import-") for x in os.listdir(store / ".morph-import")), "a failed import leaves no work folder")
     r = run("run")
     ok(r.returncode == 0 and "imported 1" in r.stdout, "the failed session is tried again on the next run")
@@ -203,11 +203,54 @@ with tempfile.TemporaryDirectory() as tmp:
     r = run("run", MORPH_IMPORT_STORE=str(root / "empty"))
     ok(r.returncode == 2 and "not a Morph store" in r.stderr and "morph init" in r.stderr, "no store: exit 2, with the command that makes one")
 
-    import fcntl
-    held = open(store / ".morph-import" / "lock", "w")
-    fcntl.flock(held, fcntl.LOCK_EX)
+    pair = root / "split.jsonl"
+    split = dict(LINES[2], message=dict(LINES[2]["message"], id="same"))
+    write_session(pair, [split, split], junk=False)
+    _, total = mi.events_of(str(pair), "fallback")
+    ok(total["tokens_in"] == 100 and total["tokens_out"] == 20, "split Claude replies count once")
+
+    rollout = archive / "box" / "codex" / "2026" / "rollout-1.jsonl"
+    def record(kind, **values):
+        return {"timestamp": "2026-12-01T00:00:01Z", "type": kind, "payload": values}
+
+    records = [
+        record("session_meta", id="thread-42", cwd="/project", base_instructions="system only"),
+        record("turn_context", model="test-model", turn_id="t"),
+        record("response_item", type="message", role="developer", content=[{"text": "context only"}]),
+        record("response_item", type="message", role="user", content=[{"type": "input_text", "text": BIG}]),
+        record("event_msg", type="user_message", message=BIG),
+        record("response_item", type="function_call", name="exec_command", arguments='{"cmd":"date"}', call_id="a"),
+        record("response_item", type="function_call_output", output=BIG, call_id="a"),
+        record("response_item", type="custom_tool_call", name="patch", input=BIG, call_id="b"),
+        record("response_item", type="custom_tool_call_output", output="ok", call_id="b"),
+        record("response_item", type="message", role="assistant", content=[{"type": "output_text", "text": BIG}]),
+        record("event_msg", type="task_complete", last_agent_message=BIG),
+        record("token_usage_record", usage={"input_tokens": 5, "output_tokens": 7}),
+        record("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": 5, "output_tokens": 7}}),
+    ]
+    write_session(rollout, records, junk=False)
+    seq, stats = mi.events_of(str(rollout), "fallback")
+    primary = [x for x in seq if x["kind"] != "note"]
+    ok([x["kind"] for x in primary] == ["user", "tool_call", "tool_result", "tool_call", "tool_result", "assistant"],
+       "Codex prompts, replies and both call forms, without event duplicates")
+    ok(all(x["payload"]["text"] == BIG for x in [primary[0], primary[2], primary[-1]]), "Codex long text survives")
+    ok([x["payload"]["tool_use_id"] for x in primary[1:-1]] == ["a","a","b","b"], "pair calls")
+    ok(stats["tokens_in"] == 5 and stats["tokens_out"] == 7, "avoid double-counting usage")
     r = run("run")
-    ok(r.returncode == 3 and "another run holds the lock" in r.stdout, "a second run steps aside")
-    held.close()
+    ok("imported 1" in r.stdout, "import Codex")
+    run_obj = json.loads(sorted((store / "kept").glob("*.run.json"))[-1].read_text())
+    env_record = run_obj["environment"]
+    ok(run_obj["agent"]["id"] == "codex-archive" and env_record["model"] == "test-model" and
+       env_record["parameters"]["session_id"] == "thread-42", "identity for correlation")
+    ok("imported 0" in run("run").stdout, "no duplicate on replay")
+    records[0]["payload"]["id"] = "thread-43"
+    write_session(rollout, records, junk=False)
+    ok("imported 1" in run("run").stdout, "same-length replacement must be indexed")
+
+    import fcntl
+    with open(store / ".morph-import" / "lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        r = run("run")
+        ok(r.returncode == 3 and "another run holds the lock" in r.stdout, "a second run steps aside")
 
 print("ok — %d morph-import checks passed" % checks)

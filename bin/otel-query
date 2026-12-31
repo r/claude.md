@@ -64,7 +64,10 @@ DEFAULT_UIDS = {"loki": "loki", "tempo": "tempo", "prom": "prometheus"}
 # out of a reader's context unless asked for.
 SENSITIVE_KEYS = frozenset(
     {
-        "prompt",
+        "prompt", "user_prompt", "agent_response", "response_text", "input", "output",
+        "message", "command", "arguments", "tool_arguments", "tool_result", "tool_details",
+        "new_context", "system_reminders", "api_request_body", "api_response_body",
+        "gen_ai_input_messages", "gen_ai_output_messages",
         "tool_parameters",
         "tool_input",
         "tool_output",
@@ -111,6 +114,10 @@ def clamp_limit(n: int) -> int:
     return max(1, min(int(n), MAX_LIMIT))
 
 
+def sensitive(key: Any) -> bool:
+    return isinstance(key, str) and key.lower().replace(".", "_").replace("-", "_") in SENSITIVE_KEYS
+
+
 def redact(obj: Any, raw: bool = False) -> Any:
     """Drop sensitive free-text fields anywhere in a JSON structure."""
     if raw:
@@ -118,7 +125,14 @@ def redact(obj: Any, raw: bool = False) -> Any:
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            out[k] = REDACTED if k in SENSITIVE_KEYS else redact(v)
+            if sensitive(k) or (k == "value" and sensitive(obj.get("key"))):
+                out[k] = REDACTED
+            elif k == "values" and "stream" in obj and isinstance(v, list):
+                # Loki streams carry arbitrary, sometimes JSON-encoded text as the second element.
+                out[k] = [[row[0], REDACTED, *redact(row[2:])] if isinstance(row, list) and len(row) >= 2
+                          else REDACTED for row in v]
+            else:
+                out[k] = redact(v)
         return out
     if isinstance(obj, list):
         return [redact(v) for v in obj]
@@ -215,10 +229,10 @@ def fetch(url: str, cfg: Dict[str, str], timeout: float = 30.0) -> Any:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8") or "null")
     except urllib.error.HTTPError as e:
-        detail = e.read(300).decode("utf-8", "replace").strip()
-        raise QueryError("HTTP {} from {}: {}".format(e.code, url.split("?")[0], detail))
+        e.close()
+        raise QueryError("HTTP {} from {}".format(e.code, url.split("?")[0])) from e
     except (urllib.error.URLError, OSError) as e:
-        raise QueryError("cannot reach {}: {}".format(url.split("?")[0], e))
+        raise QueryError("cannot reach {}: {}".format(url.split("?")[0], e)) from e
 
 
 def run_loki(cfg: Dict[str, str], q: str, since: str, limit: int, now: float) -> Any:

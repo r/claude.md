@@ -72,6 +72,11 @@ def test_redact_nested() -> None:
     check("nested prompt redacted", out["a"][0]["prompt"] == oq.REDACTED)
     check("top-level tool_parameters redacted", out["tool_parameters"] == oq.REDACTED)
     check("ordinary field kept", out["a"][0]["tool_name"] == "Bash")
+    private = {"stream": {"user_prompt": "secret", "tool.output": "secret", "agent_response": "secret"},
+               "values": [["123", "secret", {"tool_arguments": "secret"}]],
+               "attributes": [{"key": "user_prompt", "value": {"stringValue": "secret"}}]}
+    check("Loki line, structured metadata and OTLP pairs", "secret" not in json.dumps(oq.redact(private)))
+    check("preserve numeric series", oq.redact({"values": [[123, "12"]]})["values"][0][1] == "12")
     check("--raw keeps everything", oq.redact(data, raw=True) == data)
 
 

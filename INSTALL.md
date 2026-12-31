@@ -117,25 +117,17 @@ the whole point of a hook is that it's a guarantee rather than a request, and a 
 checks is a request again. To see the guardrail ask, follow step 4 of
 [docs/ADOPTING.md](docs/ADOPTING.md).
 
-## Optional: record every session (morph trace capture)
+## Other agents and session capture
 
-The `morph-global-{prompt,stop}` hooks can archive every Claude Code session — prompts, responses,
-and tool calls — into a single local [morph](https://r.github.io/morph/) store, regardless of which
-directory you're working in. It's **off by default and costs nothing until you opt in**: both hooks
-bail in one line of bash if the store doesn't exist, so an un-opted machine never even starts Python.
+The root `AGENTS.md` is for contributors to this repository. The installer leaves other clients'
+settings alone. For a global Codex or OpenCode agreement, review [the portable text](docs/AGENTS.global.md)
+and merge it into the client's user instructions. See [the compatibility notes](docs/AGENT-DESIGN.md).
 
-To turn it on (needs the `morph` binary):
-
-```bash
-mkdir -p ~/.claude/morph-traces && cd ~/.claude/morph-traces && git init && morph init --git-init .
-```
-
-From then on, browse sessions with `morph session list` / `morph session show --with-trace <hash>`.
-To turn it off, remove `~/.claude/morph-traces` (or the two hooks from `settings.json`). Everything
-stays local — nothing is uploaded.
-
-The hooks cut each message at 2,000 characters. `bin/session-archive` keeps every transcript whole in
-one tree (its header is the manual), and `bin/morph-import` builds a morph store from that archive.
+Use `~/.claude/bin/agent-capture claude` or `~/.claude/bin/agent-capture codex` for local
+telemetry and full private snapshots. The first run can copy older sessions. Read
+[storage, privacy, Morph and native OTel setup](docs/OTEL.md) first. Use the normal client to
+stop this extra capture. Existing archive files remain. The legacy Morph hooks still support
+previous installations.
 
 ## Optional: run the vault spooler as a background service
 

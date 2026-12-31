@@ -1,16 +1,18 @@
 # `~/.claude` — a versioned, opinionated Claude Code setup
 
-This repository is my global [Claude Code](https://code.claude.com) configuration, kept in git. It
-serves three kinds of work: a homelab, the software I ship, and knowledge work. **One constraint
-decides everything here:** an agent's context window is its working memory, and performance degrades
-as it fills. Every file loaded at startup and every always-present rule is a tax on every request;
-compliance slips past roughly 150–200 standing instructions. So I say the least that changes
-behavior, and load depth only when it is relevant. The history is in `git log`.
+The goal is to leave an agent working safely, without waiting on routine decisions. Keep approval
+gates visible, load procedures as needed, and measure tokens per completed task alongside quality.
+This tree serves software, infrastructure and knowledge work.
+
+- [Agent instructions, research and quality checks](docs/AGENT-DESIGN.md)
+- [Local capture for Claude and Codex, native OTLP and Morph](docs/OTEL.md)
+- [Resumable plans with bounded retries](docs/RUNS.md)
 
 ## Layout
 
 ```
-CLAUDE.md             Always loaded: behavior and every gate.
+CLAUDE.md             Global Claude defaults and approval gates.
+AGENTS.md             Project guidance for work on this setup.
 skills/               Loaded on demand: homelab, networking, containment, voice, loops,
                       agent-orchestration, prerelease, software, ui-craft.
 agents/               doc-steward, editor, infra-reviewer, thought-partner, ui-reviewer.
@@ -28,6 +30,10 @@ hooks/                Run by Claude Code on its events.
   experimental/       Prototypes, not wired.
 bin/                  Plain scripts. They run without Claude Code.
   run-tests           Runs every test.
+  context-map         Lists instruction sources and direct dependency edges.
+  run-graph           Reports ready work from a plan and an evidence journal.
+  token-report        Counts Claude and Codex usage per response and week.
+  agent-capture       Launches with local OTLP and snapshots private sessions.
   claude-bootstrap    Sets up a new machine (bootstrap.profile.example).
   repo-origin         Says whose mainline a repo's is.
   waived              Reads the guardrail's audit trail.
@@ -105,14 +111,16 @@ accepted 97.6% of about 495 prompts: a gate cleared that often carries no inform
 code. `hooks/denial_log.py` logs each classifier refusal to
 `~/.claude/denials.jsonl`.
 
-**Skills, not always-loaded rules.** A skill costs about 200 characters until it loads; the eleven
-rules files were 91 KB at every launch. Every gate stays in `CLAUDE.md`, the only file the auto-mode
-classifier reads; `bin/test_skills.py` fails if one leaves.
+**Skill discovery.** Descriptions consume context even before a skill loads. Keep global gates
+in `CLAUDE.md`. `bin/test_skills.py` checks the gate language, skill names and reviewer preloads.
+`bin/context-map` lists unscoped rules and flags possible duplication.
 
 **Is it working? (`bin/trace-counts`)** prints one row a week from the transcripts on the machine:
 typed prompts, tool calls between one prompt and the next (how long a run goes before I am
 needed), asks, prompts I had to approve, refusals, corrections, reverts, reviews and their
-findings. Counts only, free, and a trend, never a score.
+findings. Counts only, free, and a trend, never a score. Under the table it prints the free space
+of each disk named in `trace-counts.disks` (a path, then a label), and LOW under 25% free: the
+watch on a store that has to stay inside a quota.
 
 **The session-start hook** (`hooks/session_start.sh`) injects the host, directory, git branch and
 running containers. It names the skill for where the session runs, and warns when the last session
@@ -122,19 +130,16 @@ in this directory ended without a clean Stop.
 `checkpoints/<session-id>/` on every prompt, after every mutating tool call and at Stop, so a killed
 session costs one turn. `/resume` reads them first. They prune at 14 days.
 
-**The session archive** (`bin/session-archive`) copies every transcript, whole, into one tree on the
-server, and never removes or overwrites anything there. Telemetry cuts tool output at 60 KB; the
-transcript is complete. The server runs `sweep` on a timer, a laptop runs `push` over ssh, and
-`verify` compares each file with its copy. The archive holds every secret a session saw: mode 0700,
-never mirrored.
+**Session capture.** `bin/agent-capture claude` and `bin/agent-capture codex` run one client
+with a private OTLP receiver and archive sessions on exit. `bin/session-archive` also supports
+separate server sweeps and explicit uploads. Existing jobs add Codex only with `--codex`.
+The raw archive can contain secrets. Keep it private and verify the copies.
+`bin/morph-import` builds an optional index after six quiet hours. The older hooks truncate
+each message at 2,000 characters.
 
-**`bin/morph-import`** builds a Morph store from the archive: each session once, after six quiet
-hours, uncut. The Morph hooks cut each message at 2,000 characters. So far it has run only against
-the fake Morph in its tests.
-
-**Telemetry** (`bin/otel-spooler.py`, `bin/otel-query`) is opt-in. The spooler buffers OTLP exports
-on localhost while my backend is unreachable: 200 MB, oldest dropped. `otel-query` reads the data
-back, read-only. Setup is in `docs/OTEL.md`, queries in `docs/OTEL-QUERY.md`.
+**Telemetry.** `bin/otel-spooler.py` queues all three signals locally. The default 200 MB cap
+includes dead letters. A configured upstream forwards the batches. `bin/otel-query` reads a
+Grafana backend. See [setup and privacy](docs/OTEL.md) and [queries](docs/OTEL-QUERY.md).
 
 **The vault curator and spooler.** When a session did real work and recorded nothing,
 `hooks/vault_curator.py` starts a detached agent at Stop. That agent may only read a digest of the
@@ -209,8 +214,7 @@ word), Anthropic `frontend-design` (the default looks, words on the screen), UI 
 Skill. The skill-writing rules above: Anthropic `skill-creator`, superpowers, Matt Pocock's skills.
 Report style: `0xpili/simplified-technical-english`. Looked at and left out: caveman's voice (1% of
 the bill), Graphify (more tokens than grep in independent runs), every plugin's hooks and routers.
-Anthropic's own `frontend-design` plugin is enabled as it ships (`enabledPlugins`); its
-`skill-creator` arrives with the account's synced skills.
+Plugin and account-synced skills vary by installation.
 
 This tree is a mirror. A script builds it from my private tree and nobody edits it by hand: the
 build drops what names my own machines, and one private name anywhere stops it.

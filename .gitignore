@@ -16,6 +16,7 @@
 !/install.sh
 !/LICENSE
 !/CLAUDE.md
+!/AGENTS.md
 !/settings.json
 !/otel.env.example
 !/bootstrap.profile.example

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""session-archive — keep every Claude session whole, once, in one place.
+"""session-archive — keep Claude and optional Codex sessions whole, once, in one place.
 
 The record of a session is its transcript: every prompt, every output, every
 tool call and result, every permission decision. Claude Code writes it under
@@ -18,6 +18,10 @@ that was rewritten is kept twice (the old bytes as NAME.superseded-<time>).
     session-archive verify          compare every source file with its archived copy
     session-archive status          files, bytes, free space, per host
     session-archive serve HOST      the receiving end of push; ssh runs it, not a person
+
+Add --codex explicitly to sweep, verify or push for Codex rollout-*.jsonl
+under CODEX_HOME/sessions (default ~/.codex/sessions). Existing push jobs
+never gain a new source implicitly. Review the destination before enabling it.
 
 THE QUEUE IS THE TRANSCRIPT FOLDER. A machine that is off the network sends
 nothing and loses nothing: Claude Code keeps the files (cleanupPeriodDays), and
@@ -111,7 +115,7 @@ def env_gb(name: str, default: float) -> int:
     try:
         return int(float(os.environ.get(name, "") or default) * GB)
     except ValueError:
-        raise Setup("{} is not a number".format(name))
+        raise Setup("{} is not a number".format(name)) from None
 
 
 def host_name(given: Optional[str] = None) -> str:
@@ -220,7 +224,7 @@ def destination(base: str, rel: str) -> str:
         if os.path.islink(dest) or (os.path.exists(dest) and not os.path.isfile(dest)):
             raise ValueError("not a regular file in the archive: {!r}".format(rel))
     except OSError as error:
-        raise ValueError("cannot place {!r}: {}".format(rel, error.strerror))
+        raise ValueError("cannot place {!r}: {}".format(rel, error.strerror)) from error
     return dest
 
 
@@ -244,9 +248,20 @@ def source_files(root: str) -> Iterator[Tuple[str, str]]:
                 yield rel, path
 
 
-def everything(home: Optional[str] = None) -> Iterator[Tuple[str, str]]:
+def everything(home: Optional[str] = None, codex: bool = False) -> Iterator[Tuple[str, str]]:
     """(path inside this host's tree, file) for all of this machine's record."""
-    for name, root in roots(home):
+    sources = roots(home)
+    if codex:
+        base = os.environ.get("CODEX_HOME") or os.path.join(home or os.path.expanduser("~"), ".codex")
+        folder = os.path.join(os.path.expanduser(base), "sessions")
+        if not os.path.isdir(folder) or os.path.islink(folder):
+            raise Setup("--codex requires a local Codex sessions directory")
+        if any(name == "codex" for name, _ in sources):
+            raise Setup("duplicate codex root in SESSION_ARCHIVE_ROOTS")
+        for rel, path in source_files(folder):
+            if re.fullmatch(r"rollout-.+[.]jsonl", os.path.basename(rel)):
+                yield "codex/" + rel, path
+    for name, root in sources:
         for rel, path in source_files(root):
             yield name + "/" + rel, path
     for rel, path in small_logs(home):
@@ -410,7 +425,8 @@ class Locked:
 
     def __init__(self, host_base: str) -> None:
         os.makedirs(host_base, mode=0o700, exist_ok=True)
-        self.handle = open(os.path.join(host_base, LOCK), "a")
+        fd = os.open(os.path.join(host_base, LOCK), os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        self.handle = os.fdopen(fd, "a")
         self.held = False
 
     def __enter__(self) -> "Locked":
@@ -468,7 +484,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         if not lock.held:
             say("another run holds this host's tree; nothing to do")
             return 0
-        for rel, path in everything():
+        for rel, path in everything(codex=args.codex):
             try:
                 dest = destination(host_base, rel)
                 reason = budget.refuse(growth(path, dest))
@@ -665,7 +681,7 @@ def send_file(stream: IO[bytes], rel: str, path: str, offset: int) -> int:
     return sent
 
 
-def push_once(target: str, only_full: Optional[List[str]] = None) -> Tuple[int, Dict[str, Any]]:
+def push_once(target: str, only_full: Optional[List[str]] = None, codex: bool = False) -> Tuple[int, Dict[str, Any]]:
     """One connection. Returns (exit code, the server's summary)."""
     try:
         proc = subprocess.Popen(ssh_command(target), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -692,7 +708,7 @@ def push_once(target: str, only_full: Optional[List[str]] = None) -> Tuple[int, 
         raise Refused("the server refused: " + refuse)
     sent = skipped = 0
     try:
-        for rel, path in everything():
+        for rel, path in everything(codex=codex):
             if only_full is not None and rel not in only_full:
                 continue
             try:
@@ -743,7 +759,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     # name on the tailnet. The first that answers gets the push.
     target, summary, worst = targets[0], {}, 0
     for target in targets:
-        code, summary = push_once(target)
+        code, summary = push_once(target, codex=args.codex)
         worst = max(worst, code)
         if summary:
             break
@@ -752,7 +768,7 @@ def cmd_push(args: argparse.Namespace) -> int:
     again = [p for p in summary.get("needfull", []) if isinstance(p, str)]
     kept_twice = summary.get("superseded", 0)
     if again:
-        _code, second = push_once(target, only_full=again)
+        _code, second = push_once(target, only_full=again, codex=args.codex)
         kept_twice += second.get("superseded", 0)
         summary["new"] = summary.get("new", 0) + second.get("new", 0)
         summary["sent"] = summary.get("sent", 0) + second.get("sent", 0)
@@ -782,13 +798,15 @@ def compare(rel: str, path: str, there_size: Optional[int], there_hash: Optional
 def cmd_verify(args: argparse.Namespace) -> int:
     named = args.to or (os.environ.get("SESSION_ARCHIVE_TO") if args.remote else None)
     target = named.replace(",", " ").split()[0] if named and named.strip() else None
+    if args.remote and not target:
+        raise Setup("verify --remote needs --to HOST or SESSION_ARCHIVE_TO")
     have: Dict[str, Tuple[int, str]] = {}
     if target:
         try:
             proc = subprocess.Popen(ssh_command(target, hashes=True),
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         except OSError as error:
-            raise Setup("cannot start ssh: {}".format(error))
+            raise Setup("cannot start ssh: {}".format(error)) from error
         rows, refuse, answered = read_manifest(proc)
         assert proc.stdin is not None
         proc.stdin.close()
@@ -806,7 +824,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             have[rel] = (size, sha256_of(os.path.join(host_base, *rel.split("/"))))
     counts = {"ok": 0, "behind": 0, "missing": 0, "different": 0}
     sources = set()
-    for rel, path in everything():
+    for rel, path in everything(codex=args.codex):
         sources.add(rel)
         size, digest = have.get(rel, (None, None))
         result = compare(rel, path, size, digest)
@@ -868,6 +886,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     one.add_argument("host")
     one.add_argument("--archive")
     one.add_argument("--hashes", action="store_true")
+    for name in ("sweep", "verify", "push"):
+        sub.choices[name].add_argument("--codex", action="store_true", help="also include private Codex rollouts")
     args = parser.parse_args(argv)
     commands = {"init": cmd_init, "sweep": cmd_sweep, "push": cmd_push, "verify": cmd_verify,
                 "status": cmd_status, "serve": cmd_serve}
