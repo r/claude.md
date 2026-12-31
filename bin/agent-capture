@@ -14,21 +14,34 @@ ROOT = Path.home() / ".local/share/agent-capture"
 ARCHIVE = ROOT / "archive"
 STORE = ROOT / "morph"
 SPOOL = ROOT / "otel"
+# The disk limits a person set. Every other override of the two tools names a place, and goes.
+LIMITS = ("SESSION_ARCHIVE_MIN_FREE_GB", "SESSION_ARCHIVE_HOST_MAX_GB", "MORPH_IMPORT_FLOOR_GB", "MORPH_IMPORT_MAX_MB")
 
 
 def snapshot(codex):
     """Keep the authoritative copy separate from both replaceable readers."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_ARCHIVE", "MORPH_IMPORT"))}
+    env = {k: v for k, v in os.environ.items()
+           if k in LIMITS or not k.startswith(("SESSION_ARCHIVE", "MORPH_IMPORT"))}
     if not ARCHIVE.exists():
         subprocess.run([BIN / "session-archive", "init", ARCHIVE], env=env, check=True)
+    steps = []
     for action in ("sweep", "verify"):
-        cmd = [BIN / "session-archive", action, "--archive", ARCHIVE]
-        if codex:
-            cmd.append("--codex")
-        subprocess.run(cmd, env=env, check=True)
+        steps.append(([BIN / "session-archive", action, "--archive", ARCHIVE] + (["--codex"] if codex else []), (0,)))
     if (STORE / ".morph").is_dir():
-        subprocess.run([BIN / "morph-import", "run", "--archive", ARCHIVE, "--store", STORE],
-                       env=env, check=True)
+        # Exit 3: another run holds the index. That run, or the next one, takes this session.
+        steps.append(([BIN / "morph-import", "run", "--archive", ARCHIVE, "--store", STORE], (0, 3)))
+    # Every step runs. Another live session can add a file between sweep and verify, and one
+    # skipped file ends a sweep non-zero: neither may keep the index from what the archive holds.
+    failed = None
+    for cmd, fine in steps:
+        try:
+            status = subprocess.run(cmd, env=env).returncode
+            if status not in fine:
+                raise subprocess.CalledProcessError(status, cmd)
+        except (OSError, subprocess.CalledProcessError) as error:
+            failed = failed or error
+    if failed:
+        raise failed
 
 
 def main():
@@ -92,13 +105,23 @@ def main():
         argv = flags + ["-c", "otel.log_user_prompt=false", "-c", "otel.log_agent_responses=false",
                         "-c", "otel.tool_result.max_bytes=0"] + argv
     try:
-        result = subprocess.call([client] + argv, env=env)
+        running = subprocess.Popen([client] + argv, env=env)
+        while True:
+            try:
+                result = running.wait()
+                break
+            except KeyboardInterrupt:
+                continue  # the terminal sent Ctrl-C to the client too: wait for its answer
     finally:
         server.shutdown()
         server.server_close()
     print("Local OTLP batches " + json.dumps(spool._received), file=sys.stderr)
     if client == "claude" or (Path(env.get("CODEX_HOME") or Path.home() / ".codex") / "sessions").is_dir():
-        snapshot(client == "codex")
+        try:
+            snapshot(client == "codex")
+        except (OSError, subprocess.CalledProcessError) as error:
+            # The client's exit status is the answer. A later snapshot takes what this one left.
+            print("agent-capture: snapshot not complete: %s" % error, file=sys.stderr)
     return result
 
 

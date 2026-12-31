@@ -165,6 +165,19 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(r.returncode == 0 and "imported 0" in r.stdout, "a second run imports nothing")
     ok(len((store / "calls.jsonl").read_text().splitlines()) == calls_before + 1, "and asks Morph for nothing but the pipeline id")
 
+    # the same bytes under a new date: hashed once, then known by the date
+    again = time.time() - 20 * 3600
+    os.utime(b, (again, again))
+    manifest_file = store / ".morph-import" / "imported.jsonl"
+    ok("to import: 0" in run("status").stdout and len(manifest_file.read_text().splitlines()) == 3, "status still writes nothing")
+    r = run("run")
+    ok(r.returncode == 0 and "imported 0" in r.stdout, "a new date on the same bytes is not a new session\n" + r.stdout)
+    last = [x for x in map(json.loads, manifest_file.read_text().splitlines()) if x["key"].endswith("bbbb.jsonl")][-1]
+    ok(last["state"] == "imported" and last["mtime_ns"] == os.stat(b).st_mtime_ns,
+       "its row now carries that date, so no later run reads the whole file again")
+    lines_now = len(manifest_file.read_text().splitlines())
+    ok(run("run").returncode == 0 and len(manifest_file.read_text().splitlines()) == lines_now, "and the row is written once")
+
     t = time.time() - 10 * 3600
     os.utime(live, (t, t))
     with open(a, "a") as fh:
@@ -246,6 +259,21 @@ with tempfile.TemporaryDirectory() as tmp:
     records[0]["payload"]["id"] = "thread-43"
     write_session(rollout, records, junk=False)
     ok("imported 1" in run("run").stdout, "same-length replacement must be indexed")
+
+    # A count that is not a whole number is no count. It must never stop the import of the rest.
+    odd = archive / "box" / "codex" / "2026" / "rollout-2.jsonl"
+    write_session(odd, [
+        record("session_meta", id="thread-44", cwd="/project"),
+        record("token_usage_record", usage={"input_tokens": {"total": 5}, "output_tokens": "1.5k"}),
+        record("event_msg", type="token_count", info={"total_token_usage": {"input_tokens": [5], "output_tokens": 7}}),
+    ], junk=False)
+    _, stats = mi.events_of(str(odd), "fallback")
+    ok(stats["tokens_in"] == 0 and stats["tokens_out"] == 7, "a Codex token count that is not a number counts as none")
+    write_session(pair, [dict(split, message=dict(split["message"], usage={"input_tokens": "many", "output_tokens": 3}))], junk=False)
+    _, stats = mi.events_of(str(pair), "fallback")
+    ok(stats["tokens_in"] == 0 and stats["tokens_out"] == 3, "and so does a Claude one")
+    r = run("run")
+    ok(r.returncode == 0 and "imported 1" in r.stdout, "the session with the odd count is imported\n" + r.stdout + r.stderr)
 
     import fcntl
     with open(store / ".morph-import" / "lock", "w") as held:

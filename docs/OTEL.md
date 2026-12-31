@@ -30,6 +30,13 @@ the client's files with `bin/agent-capture snapshot --codex` or omit `--codex` f
 A snapshot reads the default Claude and seat folders plus the selected Codex home. If you use
 other Claude profile directories, set `SESSION_ARCHIVE_ROOTS` with `bin/session-archive` directly.
 The launcher clears those overrides to avoid mixing local and remote archive settings.
+It keeps four disk limits from your environment: `SESSION_ARCHIVE_MIN_FREE_GB`,
+`SESSION_ARCHIVE_HOST_MAX_GB`, `MORPH_IMPORT_FLOOR_GB` and `MORPH_IMPORT_MAX_MB`.
+A snapshot runs every step, then exits non-zero if one failed. A file that another live session
+adds between the sweep and the check is such a failure, and the next snapshot takes it.
+An index that another snapshot holds is not a failure. After a session, a failed snapshot prints
+the reason and the client's exit status still returns. Ctrl-C goes to the client; the launcher
+waits for it and then takes the snapshot.
 
 The local directory is **`~/.local/share/agent-capture/`**, owner-only. Keep it off shared drives.
 
@@ -49,8 +56,10 @@ existing records intact. The normal client and its own history settings are inde
 To add Morph to local snapshots, initialize an empty private store once. Run these from the setup checkout.
 
 ```sh
-store="$HOME/.local/share/agent-capture/morph"
-mkdir -p -m 700 "$store"
+root="$HOME/.local/share/agent-capture"
+store="$root/morph"
+mkdir -p "$store"
+chmod 700 "$root" "$store"
 morph init --git-init "$store"
 printf '*\n' >> "$store/.git/info/exclude"
 bin/agent-capture snapshot --codex
@@ -153,9 +162,17 @@ curl -fsS http://127.0.0.1:4318/status
 4. Verify the archive and check the same session in the private reader after settling.
 
 The receiver accepts JSON or protobuf, with optional gzip, up to 32 MiB per request.
-It returns success after a local write. It replays the encoded bytes with the original encoding,
-retries connection failures and HTTP 429, 502, 503 and 504, and quarantines permanent failures.
-The [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) defines the retryable statuses.
+It returns success after a local write. It replays the encoded bytes with the original encoding.
+Any 2xx reply counts as delivered. The queue stays whole on a connection failure, a redirect,
+HTTP 401, 403, 407, 408, 429 and every 5xx: those describe the upstream, and the next cycle
+tries again. Another 4xx rejects that one batch, which moves to `dead/`. The
+[OTLP specification](https://opentelemetry.io/docs/specs/otlp/) lets an exporter retry only 429,
+502, 503 and 504. A buffer keeps more, so an expired token or a restart does not empty it.
+A file that cannot be read stays in place and does not hold the batches behind it.
+`SPOOL_UPSTREAM` must be an `http://` or `https://` URL, and `SPOOL_TOKEN` printable ASCII. Neither
+may hold a space or a line ending in the wrong place, or the spooler does not start. A value saved
+with a Windows line ending is the common case. The log names each kind of connection failure once.
+A file that is not a spool record moves to `dead/` before any request is made.
 The queue cap evicts dead letters before pending traffic. Retry uses a fixed interval.
-HTTP 200 can include partial rejection. The spooler does not decode that response or prove backend
-retention. A lost acknowledgement may cause duplicate delivery.
+A 2xx reply can include partial rejection. The spooler does not decode that response or prove
+backend retention. A lost acknowledgement may cause duplicate delivery.

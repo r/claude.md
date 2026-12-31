@@ -58,7 +58,7 @@ Gated in every mode, autopilot included. The `guardrail` hook enforces the push 
   call a paid or external API.** Ordinary feature pushes are free. A repo Claude
   started, or one where every commit is mine or Claude's, has nobody else's mainline in it: a
   fast-forward push to its main is free (in a session I sit in; a headless one still asks for a
-  repo I started). `~/.claude/bin/repo-origin` says which is which;
+  repo I started). `~/.claude/bin/repo-origin` says which is which.
   Unknown ownership, downstream consumers or a push that deploys or publishes stay gated.
   Never change an origin override to unblock yourself.
   One paid call is free: short headless `claude -p` checks on Haiku or Sonnet, while

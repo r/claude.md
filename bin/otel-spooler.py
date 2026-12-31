@@ -38,6 +38,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -58,6 +59,7 @@ MAX_REQUEST = 32 * 1024 * 1024
 _queue_lock = threading.Lock()
 _received = {path: 0 for path in PATHS}
 _forwarded = _received.copy()
+_said = set()  # lines already logged, for a fault that would repeat every cycle
 _seq = 0
 
 
@@ -148,9 +150,43 @@ def forward(meta, body):
     if TOKEN:
         req.add_header("Authorization", f"Bearer {TOKEN}")
     client = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=_ssl_ctx()))
-    with client.open(req, timeout=TIMEOUT) as response:
-        if response.status != 200:
-            raise OSError("unexpected OTLP response")
+    # Any 2xx is delivered (some backends answer 204). Every other status arrives as an HTTPError.
+    client.open(req, timeout=TIMEOUT).close()
+
+
+def upstream_fault(code):
+    """True when the status speaks of the upstream, not of this batch: keep the queue and wait.
+
+    A redirect, credentials, a timeout, a rate limit or a server error is the same answer for
+    every batch behind this one. Moving them all to dead/ would empty the queue for one bad minute.
+    """
+    return code < 400 or code >= 500 or code in (401, 403, 407, 408, 429)
+
+
+def plain(value):
+    return isinstance(value, str) and value.isascii() and value.isprintable()
+
+
+def check_upstream():
+    """Refuse to start with a URL or a token that no request can carry."""
+    parts = urllib.parse.urlsplit(UPSTREAM)
+    if UPSTREAM and (parts.scheme not in ("http", "https") or not parts.netloc
+                     or not plain(UPSTREAM) or " " in UPSTREAM):
+        sys.exit("SPOOL_UPSTREAM must be an http:// or https:// URL: ASCII, no space, no line ending")
+    if not plain(TOKEN):
+        sys.exit("SPOOL_TOKEN must be printable ASCII with no line ending")
+
+
+def valid(meta):
+    """A record this spooler wrote: a known path, and header values that are plain text."""
+    return (isinstance(meta, dict) and isinstance(meta.get("path"), str) and meta["path"] in PATHS
+            and plain(meta.get("content_type") or "") and plain(meta.get("content_encoding") or ""))
+
+
+def log_once(msg):
+    if msg not in _said:
+        _said.add(msg)
+        log(msg)
 
 
 def flusher():
@@ -163,29 +199,41 @@ def flusher():
         files = sorted(SPOOL_DIR.glob("*.spool"))
         sent = 0
         for f in files:
+            # First the record, which is ours to judge. Then the send, where every fault but a
+            # 4xx about this one batch is the same for the batches behind it: keep the queue.
             try:
                 meta, body = read_spool(f)
-                if not isinstance(meta, dict) or meta.get("path") not in PATHS:
-                    raise ValueError("invalid request metadata")
-                forward(meta, body)
-                f.unlink(missing_ok=True)
-                _forwarded[meta["path"]] += 1
-                sent += 1
-                continue
             except FileNotFoundError:
-                if f.exists():
-                    break  # e.g. missing CA
-                continue
-            except urllib.error.HTTPError as e:
-                e.close()
-                if e.code in (429, 502, 503, 504):
-                    log(f"upstream {e.code}, keeping queue")
+                continue  # sent or evicted since the listing
+            except OSError:
+                log_once(f"cannot read {f.name}; left in place")
+                continue  # one file that cannot be opened must not hold the batches behind it
+            except (ValueError, struct.error):
+                meta = None
+            reason = "invalid spool record"
+            if valid(meta):
+                try:
+                    forward(meta, body)
+                    f.unlink(missing_ok=True)
+                    _forwarded[meta["path"]] += 1
+                    sent += 1
+                    continue
+                except urllib.error.HTTPError as e:
+                    e.close()
+                    if upstream_fault(e.code):
+                        log(f"upstream {e.code}, keeping queue")
+                        break
+                    reason = f"upstream {e.code}"
+                except (http.client.HTTPException, OSError) as e:
+                    # Offline, TLS, a missing CA: try again next cycle. Said once for each kind,
+                    # and by kind only: the text can hold the upstream's address.
+                    log_once(f"cannot reach the upstream ({type(e).__name__}); keeping queue")
                     break
-                reason = f"upstream {e.code}"
-            except (TypeError, ValueError, struct.error):
-                reason = "invalid spool record"
-            except (http.client.HTTPException, OSError):
-                break
+                except ValueError as e:
+                    # The client library refused the URL or a header. The text can hold the
+                    # token, so only the kind is logged.
+                    log_once(f"cannot send ({type(e).__name__}); check SPOOL_UPSTREAM and SPOOL_TOKEN")
+                    break
             try:
                 with _queue_lock:
                     DEAD_DIR.mkdir(mode=0o700, exist_ok=True)
@@ -262,6 +310,7 @@ def prepare_spool():
 
 def main():
     os.umask(0o077)
+    check_upstream()
     prepare_spool()
     threading.Thread(target=flusher, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)

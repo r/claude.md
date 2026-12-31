@@ -124,6 +124,11 @@ def tool_event(part):
     return kind, payload
 
 
+def count(value):
+    """A token count as the client wrote it. Anything but a whole number is no count."""
+    return value if type(value) is int else 0
+
+
 def codex_event(rec, stats):
     """Map rollout response items once. UI notifications repeat messages and calls.
 
@@ -146,8 +151,8 @@ def codex_event(rec, stats):
     elif kind == "token_usage_record":
         usage = data.get("usage")
         if isinstance(usage, dict):
-            stats["tokens_in"] += int(usage.get("input_tokens") or 0)
-            stats["tokens_out"] += int(usage.get("output_tokens") or 0)
+            stats["tokens_in"] += count(usage.get("input_tokens"))
+            stats["tokens_out"] += count(usage.get("output_tokens"))
             return "note", {"text": "usage", "usage": usage}
     elif kind == "event_msg":
         if sub == "token_count":
@@ -212,8 +217,8 @@ def events_of(path, fallback_ts):
                 # Claude may split a single API reply into several lines with repeated usage.
                 key = msg.get("id") or rec.get("requestId") or stats["lines"]
                 old_in, old_out = usage_per_message.get(key, (0, 0))
-                usage_per_message[key] = (max(old_in, int(usage.get("input_tokens") or 0)),
-                                          max(old_out, int(usage.get("output_tokens") or 0)))
+                usage_per_message[key] = (max(old_in, count(usage.get("input_tokens"))),
+                                          max(old_out, count(usage.get("output_tokens"))))
             if msg.get("model"):
                 meta["model"] = msg["model"]
                 stats["model"] = stats["model"] or str(msg["model"])
@@ -248,8 +253,8 @@ def events_of(path, fallback_ts):
         stats["tokens_in"] += inputs
         stats["tokens_out"] += outputs
     if stats.get("total") and not (stats["tokens_in"] or stats["tokens_out"]):
-        stats["tokens_in"] = int(stats["total"].get("input_tokens") or 0)
-        stats["tokens_out"] = int(stats["total"].get("output_tokens") or 0)
+        stats["tokens_in"] = count(stats["total"].get("input_tokens"))
+        stats["tokens_out"] = count(stats["total"].get("output_tokens"))
     return events, stats
 
 
@@ -279,7 +284,8 @@ class Manifest:
         self.rows[row["key"]] = row
 
 
-def plan(archive, manifest, now, settle_hours):
+def plan(archive, manifest, now, settle_hours, redated=None):
+    """Sort the archive. `redated` collects rows to write again: the same bytes under a new date."""
     todo, waiting, done, skipped = [], [], 0, 0
     for key, path in sources(archive):
         try:
@@ -287,9 +293,19 @@ def plan(archive, manifest, now, settle_hours):
         except OSError:
             continue
         row = manifest.rows.get(key)
-        if (row and row.get("size") == st.st_size
-                and (row.get("mtime_ns") == st.st_mtime_ns or
-                     (row.get("sha256") and row["sha256"] == file_sha(path)))):
+        same = False
+        if row and row.get("size") == st.st_size:
+            same = row.get("mtime_ns") == st.st_mtime_ns
+            if not same and row.get("sha256"):
+                try:
+                    same = row["sha256"] == file_sha(path)
+                except OSError:
+                    continue  # gone since the listing
+                if same and redated is not None:
+                    # A row from before dates were kept, or a touched file. With the date in
+                    # the row, the next run does not read the whole file again.
+                    redated.append(dict(row, mtime_ns=st.st_mtime_ns))
+        if same:
             done += row.get("state") == "imported"
             skipped += row.get("state") == "skipped"
             continue
@@ -407,7 +423,10 @@ def main(argv=None):
     imported = failed = too_big = 0
     try:
         manifest = Manifest(args.store)
-        todo, waiting, done, skipped = plan(args.archive, manifest, time.time(), SETTLE_HOURS)
+        redated = []
+        todo, waiting, done, skipped = plan(args.archive, manifest, time.time(), SETTLE_HOURS, redated)
+        for row in redated:
+            manifest.add(row)
         pipeline = morph(binary, args.store, ["pipeline", "identity-hash"])
         for key, path, size, _ in todo[: args.limit or None]:
             if free_gb(args.store) < FLOOR_GB:
