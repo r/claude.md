@@ -1,6 +1,6 @@
 ---
 name: ui-craft
-description: The quality floor and the check for anything a person looks at. Load BEFORE building or changing a page, a screen, a view, a component, a form, a table, a dashboard, a modal, an empty or error state, CSS or a layout, a SwiftUI or AppKit view, or the interface of an internal tool. Load it also before calling such work done. It holds the numeric floor, the states every screen needs, the looks to refuse, and the capture-and-review step. Not for charts (use dataviz) and not for a Claude Design canvas (use design-loop).
+description: Load before building, changing or reviewing a screen, page, component, dashboard, form, table, modal, empty state, CSS layout, internal tool UI, SwiftUI or AppKit view. Excludes dedicated chart design and Claude Design canvas work.
 ---
 
 # UI craft: the floor and the check

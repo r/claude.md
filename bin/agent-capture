@@ -16,7 +16,6 @@ STORE = ROOT / "morph"
 SPOOL = ROOT / "otel"
 
 
-
 def snapshot(codex):
     """Keep the authoritative copy separate from both replaceable readers."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_ARCHIVE", "MORPH_IMPORT"))}
@@ -78,6 +77,8 @@ def main():
     client = args.action
     argv = sys.argv[2:]
     env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
+    for key in ("NO_PROXY", "no_proxy"):
+        env[key] = ",".join(filter(None, [env.get(key), "127.0.0.1", "localhost"]))
     if client == "claude":
         env.update(CLAUDE_CODE_ENABLE_TELEMETRY="1", CLAUDE_CODE_ENHANCED_TELEMETRY_BETA="1",
                    OTEL_METRICS_EXPORTER="otlp", OTEL_LOGS_EXPORTER="otlp", OTEL_TRACES_EXPORTER="otlp",

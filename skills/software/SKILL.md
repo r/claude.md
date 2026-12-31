@@ -1,6 +1,6 @@
 ---
 name: software
-description: Engineering defaults and the done gate for software the owner builds. Load BEFORE writing or changing code in a project of his: a feature, a bug fix, a refactor, a migration, a new project or repo, a test, a CLI or internal tool, a web app, a Mac or iOS app. Load it also before calling such work done, before the commit or PR that lands it, and when a fix has failed twice. Not for homelab or infra operations, and not for prose.
+description: Load before a code change, feature, bug fix, refactor, migration, test, CLI, web or native app, or new repo. Also load for failed fixes, final verification, commits and PRs. Excludes prose and homelab operations.
 ---
 
 # Software I build
@@ -48,7 +48,7 @@ Tests passing is not the app working. Before "done", run the real thing and read
 
 | Kind | Run | Look at |
 |---|---|---|
-| Web app | the `run` skill; a real browser | the changed flow, as a user would do it; the console; a phone width |
+| Web app | project start command and a real browser | the changed flow, as a user would do it; the console; a phone width |
 | Mac or iOS app | build, then the Simulator or `open` the app | the changed screen; dark mode; large text (`ui-craft` has the commands) |
 | CLI or internal tool | the real command on real input | its output and its exit code, pasted |
 | Library | the smallest caller | the value it returns |

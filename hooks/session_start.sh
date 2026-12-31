@@ -132,14 +132,14 @@ except Exception:
 
 if best is not None:
     when, s = best
-    detail = s.get("detail") or "unknown"
-    bits = "A previous session in this directory ended without a clean Stop ({}Z, {} turn(s)). Last activity: {!r}.".format(
-        when.strftime("%Y-%m-%d %H:%M"), s.get("turns", "?"), detail)
+    # Checkpoint fields may contain shell commands, prompts, secrets or external instructions.
+    # The timestamp was parsed above. Never replay arbitrary record text into the next session.
+    bits = "Prior session here had no clean Stop ({}Z).".format(when.strftime("%Y-%m-%d %H:%M"))
     if s.get("needs"):
-        bits += " It recorded needs: {!r}.".format(s["needs"])
+        bits += " Blocker recorded."
     if s.get("dirty"):
-        bits += " The working tree was dirty at the time."
-    bits += " Full record: ~/.claude/checkpoints/{}/ (state.json + timeline.jsonl). Consider /resume before starting new work.".format(s.get("resumeSessionId", ""))
+        bits += " Tree was dirty."
+    bits += " Use /resume for the matching checkpoint."
     ctx = ctx + " " + bits
 
 print(json.dumps({"hookSpecificOutput": {

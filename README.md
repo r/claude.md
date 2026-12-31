@@ -124,7 +124,7 @@ watch on a store that has to stay inside a quota.
 
 **The session-start hook** (`hooks/session_start.sh`) injects the host, directory, git branch and
 running containers. It names the skill for where the session runs, and warns when the last session
-in this directory ended without a clean Stop.
+in this directory ended without a clean Stop. Prompt and command text stay in the checkpoint.
 
 **Checkpoint** (`hooks/checkpoint.py`) writes `state.json` and `timeline.jsonl` under
 `checkpoints/<session-id>/` on every prompt, after every mutating tool call and at Stop, so a killed

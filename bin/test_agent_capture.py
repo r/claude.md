@@ -11,6 +11,7 @@ CLIENT = r'''#!/usr/bin/env python3
 import json, os, pathlib, re, sys, urllib.request
 home = pathlib.Path.home()
 assert "SPOOL_UPSTREAM" not in os.environ
+assert "127.0.0.1" in os.environ["NO_PROXY"].split(",")
 assert "OTEL_EXPORTER_OTLP_HEADERS" not in os.environ
 assert sys.argv[-1] == "test prompt"
 if pathlib.Path(sys.argv[0]).name == "claude":
