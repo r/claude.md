@@ -56,6 +56,7 @@ classifier used to:
 | `--force`, `-f`, `+branch`, `--delete`, `:branch`, `--mirror`, `--prune` | asks, on any branch |
 | A URL, a path or an expanded word as the destination; `--repo` | asks |
 | A word with a brace or a wildcard (`{a,b}`, `refs/heads/*`) | asks |
+| `$'…'` quoting, or a redirect attached to a word (`main>/dev/null`) | asks |
 | `--receive-pack` / `--exec`; `git -c … push` | asks |
 | A push option that makes the server merge (`merge_request.merge_when_pipeline_succeeds`) | asks |
 | Lands on main | the three answers above |

@@ -201,26 +201,33 @@ def push_leased_only(segment: str) -> bool:
 PUSH_VALUE_OPTS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
 PUSH_REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 PUSH_SERVER_MERGE = re.compile(r"merge_request\.(?:merge_when_pipeline_succeeds|auto_merge)")
+# `{a,b}`, `{1..3}`, `*`, `?`, `[`: the shell or git turns one word into several names.
+# `${VAR}` and `@{u}` hold no comma and no `..`: each stays one word.
+PUSH_MANY_NAMES = re.compile(r"[*?\[]|\{[^{}]*(?:,|\.\.)[^{}]*\}")
 
 
 def push_odd_shape(segment: str) -> str | None:
     """Why this push asks whatever branch it lands on, or None.
 
     The destination is the first word after `push` that is not an option or an
-    option's value. A remote's name is letters, digits, `.`, `_` and `-`;
+    option's value; an option may follow it. A remote's name is letters, digits, `.`, `_` and `-`;
     anything else (a URL, a path, a quoted or expanded word) is not read as one.
     That errs toward asking."""
     tokens = _words(segment)
     if "push" not in tokens:
         return None
+    try:
+        unread = "$'" in segment or '$"' in segment or not shlex.split(segment)
+    except ValueError:
+        unread = True
+    if unread:
+        return "its quoting is not read here (`$'…'`, or a quote left open)"
     at = tokens.index("push")
     if "-c" in tokens[:at]:
         return "it overrides git's configuration for this one push (`-c`)"
-    if any(c in token for token in tokens[at + 1 :] for c in "{*?["):
-        return "a word of it has a brace or a wildcard, so it may name other branches"
     if PUSH_SERVER_MERGE.search(segment):
         return "it asks the server to merge the branch by itself"
-    dest: str | None = None
+    words: list[str] = []  # the remote, then the refspecs
     skip = False
     for token in tokens[at + 1 :]:
         if skip:
@@ -233,11 +240,13 @@ def push_odd_shape(segment: str) -> str | None:
         if token in PUSH_VALUE_OPTS:
             skip = True
             continue
-        if token.startswith("-"):
-            continue
-        dest = token
-        break
-    if dest is not None and not PUSH_REMOTE_NAME.match(dest):
+        if not token.startswith("-"):
+            words.append(token)
+    if any(PUSH_MANY_NAMES.search(word) for word in words):
+        return "a word of it has a brace or a wildcard, so it may name other branches"
+    if any(("<" in word or ">" in word) and not REDIRECT.match(word) for word in words):
+        return "a redirect is attached to a word of it: put a space before `>`"
+    if words and not PUSH_REMOTE_NAME.match(words[0]):
         return "its destination is a URL, a path or an expanded word, not a remote of this repo"
     return None
 
@@ -337,8 +346,14 @@ def _heredoc_starts(line: str) -> list[tuple[bool, str]]:
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)")
-# `2>&1`, `>&2`, `&>log`: a redirect. Its `&` ends no command, so it must not split the line.
-AMP_REDIRECT = re.compile(r"\d*[<>]&[\d-]*|&>>?")
+# `2>&1`, `>&2`, `<&-`: a redirect with no file. Its `&` ends no command.
+AMP_DUP = re.compile(r"\d{0,3}[<>]&(?:\d{1,3}|-)(?![^\s;&|<>])")
+
+
+def _no_amp_redirects(text: str) -> str:
+    """The same line with no `&` inside a redirect, so a split at `&` cuts commands only.
+    `&>log` and `>&log` become `>log`: the file stays a redirect's target, not a word."""
+    return AMP_DUP.sub(" ", text).replace("|&", "|").replace("&>", ">").replace(">&", ">")
 HEREDOC_WORD = r"-?\s*(?:'[^']+'|\"[^\"]+\"|\\?[^\s;&|<>()]+)"
 PIPED_ON = re.compile(HEREDOC_WORD + r"[^|;&\n]*\|(?!\|)([^|;&\n]*)")
 COMPOUND_END = {"done", "fi", "esac", "}", ")"}
@@ -374,8 +389,7 @@ def _feeds_a_shell(line: str) -> bool:
     body fed to `while read l; do eval "$l"; done`. _segments skips those bodies.
     """
     for op in HEREDOC_OP.finditer(line):
-        head = AMP_REDIRECT.sub(" ", line[: op.start()])
-        tail = AMP_REDIRECT.sub(" ", line[op.end():]).replace("|&", "|")
+        head, tail = _no_amp_redirects(line[: op.start()]), _no_amp_redirects(line[op.end():])
         segments = SEGMENT.split(head)
         last = WRAPPER.sub("", segments[-1].strip()).split()
         compound = (not last or last[0] in COMPOUND_END or last[0].startswith(("}", ")", "("))
@@ -392,7 +406,7 @@ def _heredoc_reader(line: str) -> str:
     """Who reads the heredoc this line opens: "shell", "python" or "" (data)."""
     if _feeds_a_shell(line):
         return "shell"
-    head = SEGMENT.split(AMP_REDIRECT.sub(" ", line.split("<<", 1)[0]))[-1]
+    head = SEGMENT.split(_no_amp_redirects(line.split("<<", 1)[0]))[-1]
     words = _unwrap(_split_redirects(_tokens(head))[0])
     if not words or not PYTHON_WORD.match(words[0].rsplit("/", 1)[-1]):
         return ""
@@ -1969,8 +1983,6 @@ def _repo_origin(directory: str) -> str | None:
     roots = repo_root_commits(git)
     if not roots:
         return None
-    if (git("rev-parse", "--is-shallow-repository") or "").strip() != "false":
-        return None  # a shallow clone hides its first commit and other people's commits
 
     overlay = load_origin_db()
     for sha in roots:
@@ -1978,6 +1990,8 @@ def _repo_origin(directory: str) -> str | None:
         declared = entry.get("origin") if isinstance(entry, dict) else entry
         if declared in {"claude", "human"}:
             return declared
+    if (git("rev-parse", "--is-shallow-repository") or "").strip() != "false":
+        return None  # a shallow clone hides its first commit and other people's commits
 
     # Several roots means a grafted or subtree-merged history; every one of
     # them has to be Claude's before the repo counts as Claude's.

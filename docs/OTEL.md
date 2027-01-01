@@ -194,7 +194,8 @@ nothing, logs one line that names the setting, and `/status` shows `"forwarding"
 the same reason. Correct the value and restart the service: the queue then drains.
 A token is never sent over plain `http://` to a host that is not loopback. That setting is the
 same kind of fault: forwarding is off, every batch stays queued, and `/status` names `SPOOL_TOKEN`.
-Use `https://`. A listener on loopback answers `403` to a request whose `Host` header names another
+Use `https://`. A loopback upstream is reached directly: `http_proxy` is not used for it.
+A listener on loopback answers `403` to a request whose `Host` header names another
 machine. That stops a web page that points its own name at `127.0.0.1` (DNS rebinding).
 The log names the cause of a connection failure (`ConnectionRefusedError`,
 `gaierror`, `SSLCertVerificationError`) once for each outage. A delivered batch ends the outage.

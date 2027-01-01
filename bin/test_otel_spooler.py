@@ -553,6 +553,40 @@ class TestSpool(unittest.TestCase):
             seen = subprocess.run(["sed", "-n", found.group(1)], input=r.read(), capture_output=True).stdout
         self.assertEqual(seen.strip(), b"SPOOL_TOKEN would cross the network")
 
+    def test_a_proxy_never_gets_the_token_of_a_loopback_upstream(self):
+        """`http_proxy` in the environment must not carry a loopback batch, and its token, elsewhere."""
+        got = {"proxy": [], "upstream": []}
+
+        def recorder(name):
+            class Recorder(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    got[name].append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+            return Recorder
+
+        spool.UPSTREAM = self.serve(recorder("upstream"))
+        spool.write_spool("/v1/logs", "application/json", b"{}")
+        with patch.dict(os.environ, {"http_proxy": self.serve(recorder("proxy")), "no_proxy": ""}):
+            self.flush_once()
+        self.assertEqual(got, {"proxy": [], "upstream": ["Bearer fake"]})
+
+    def test_bootstrap_goes_on_when_the_receiver_is_down(self):
+        """The bootstrap runs under `set -euo pipefail`: a refused connection must not end it."""
+        if not (HERE / "claude-bootstrap").is_file():
+            self.skipTest("no bootstrap in this tree")
+        line = next(ln for ln in (HERE / "claude-bootstrap").read_text().splitlines() if ln.lstrip().startswith("FWD="))
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        done = subprocess.run(["bash", "-c", "set -euo pipefail\n%s\necho reached" % line.replace("4318", str(port))],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.stdout.strip(), "reached", done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

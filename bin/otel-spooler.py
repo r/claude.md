@@ -168,7 +168,10 @@ def forward(meta, body):
         req.add_header("Content-Encoding", meta["content_encoding"])
     if TOKEN:
         req.add_header("Authorization", f"Bearer {TOKEN}")
-    client = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=_ssl_ctx()))
+    handlers = [NoRedirect, urllib.request.HTTPSHandler(context=_ssl_ctx())]
+    if loopback(urllib.parse.urlsplit(UPSTREAM).hostname or ""):
+        handlers.append(urllib.request.ProxyHandler({}))  # `http_proxy` would carry the token away
+    client = urllib.request.build_opener(*handlers)
     # Any 2xx is delivered (some backends answer 204). Every other status arrives as an HTTPError.
     client.open(req, timeout=TIMEOUT).close()
 

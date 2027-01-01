@@ -1538,6 +1538,21 @@ def test_quotes_and_escapes_do_not_hide_what_a_push_does() -> None:
     # A wildcard names every branch, main too: as a refspec, or as a glob the shell fills in.
     for command in ("git push origin 'refs/heads/*:refs/heads/*'", "git push origin mai?", "git push origin ma[i]n"):
         assert verdict(command, "topic") == "ask", command
+    # `$'…'` and `$"…"` are not read here, so a push that uses one asks.
+    for command in ("git push -o $'it\\'s' origin 'main'", "git push origin --$'force' topic",
+                    "git push origin $':topic'", 'git push origin --$"force" topic'):
+        assert verdict(command, "topic") == "ask", command
+    # A quote cut by a `;` inside it, a redirect attached to a word, an option after the remote.
+    for command in ("git push origin 'main' -o 'a;b'", "git push origin main>/dev/null",
+                    "git push origin --receive-pack=/tmp/x topic", "git push origin topic --exec=/tmp/x"):
+        assert verdict(command, "topic") == "ask", command
+    # Daily work stays free: a variable in braces, an upstream, a title, a redirect, a comment.
+    for command, origin in (('git push -u origin "${BRANCH}"', "claude"), ('git push origin "v${VERSION}"', "solo"),
+                            ("git push origin HEAD@{u}", "human"), ("git push origin fix/gate # not main", "human"),
+                            ('git push -o merge_request.title="Ready?" origin fix/gate', "human"),
+                            ("git push origin fix/gate >/dev/null 2>&1", "human"),
+                            ("git push -q origin fix/gate 2>/dev/null", "human")):
+        assert verdict(command, "fix/gate", origin) is None, (command, origin)
     # A quoted plain branch, and `@` off the mainline, stay free.
     for command in ('git push -u origin "fix/gate"', "git push origin 'fix/gate:fix/gate'", "git push origin @",
                     "git push origin @:refs/heads/fix/gate"):
@@ -1553,7 +1568,14 @@ def test_a_redirect_does_not_hide_who_reads_a_heredoc() -> None:
                    "cat <<EOF 2>&1 | bash", "cat <<EOF |& ssh host-a bash -s"):
         assert guardrail._feeds_a_shell(opener), opener
         assert verdict(opener + "\ngit push origin main\nEOF") == "ask", opener
-    assert guardrail._heredoc_reader("python3 2>&1 <<EOF") == "python"
+    for opener in ("python3 2>&1 <<EOF", "python3 &>/dev/null <<EOF", "python3 &> log <<EOF",
+                   "python3 >&log <<EOF", "python3 &>>log <<EOF"):  # the file is no script for python
+        assert guardrail._heredoc_reader(opener) == "python", opener
+    # A long run of digits must not stall the hook past its time limit.
+    import time
+    start = time.monotonic()
+    guardrail._feeds_a_shell("echo " + "7" * 30000 + " <<EOF")
+    assert time.monotonic() - start < 2, "the redirect pattern is quadratic on digits"
     # What is data stays data, and a real `&` still ends a command.
     for opener in ("git commit -F - 2>&1 <<'EOF'", "cat > notes.md 2>&1 <<EOF", "bash build.sh & cat <<EOF"):
         assert not guardrail._feeds_a_shell(opener), opener
@@ -1584,6 +1606,11 @@ def test_a_shallow_clone_proves_nothing_about_who_owns_the_mainline() -> None:
                     out = _sp.run([sys.executable, str(tool), clone], capture_output=True, text=True,
                                   env=dict(os.environ), timeout=30).stdout
                     assert "unknown" in out and "solo" not in out and "claude" not in out.split(":", 1)[-1], out
+            # What the owner recorded still decides, in the hook as in the tool.
+            if tool.exists():
+                _sp.run([sys.executable, str(tool), clone, "--set", "claude"], capture_output=True,
+                        env=dict(os.environ), check=True, timeout=30)
+                assert guardrail._repo_origin(clone) == "claude", guardrail._repo_origin(clone)
         finally:
             del os.environ[guardrail.ORIGIN_DB_ENV]
 
