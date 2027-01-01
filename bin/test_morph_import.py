@@ -313,7 +313,8 @@ with tempfile.TemporaryDirectory() as tmp:
         write_session(folder / (name + ".jsonl"), LINES[:3], junk=False)
     write_session(folder / "b.jsonl", LINES[:3], junk=False)
     with open(folder / "b.jsonl", "a") as fh:
-        fh.write("[" * 100000 + "]" * 100000 + "\n")  # deeper than the JSON parser goes
+        # Deeper than the JSON parser goes. Python 3.14 takes 100,000 levels, so ten times that.
+        fh.write("[" * 1000000 + "]" * 1000000 + "\n")
     t = time.time() - 10 * 3600
     os.utime(folder / "b.jsonl", (t, t))
     write_session(folder / "c.jsonl", [dict(LINES[2], message=dict(LINES[2]["message"], id=["a list"]))], junk=False)

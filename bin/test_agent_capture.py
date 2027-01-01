@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (folder / "morph").mkdir(mode=0o700)
     (folder / "morph" / ".morph").mkdir()
     (home / "morph").write_text("#!/bin/sh\n[ -e \"$HOME/morph-broken\" ] && exit 1\n"
+                                "[ -e \"$HOME/morph-slow\" ] && sleep 2\n"
                                 "echo called >> \"$HOME/morph-called\"\necho id\n")
     (home / "morph").chmod(0o700)
     full = dict(env, SESSION_ARCHIVE_MIN_FREE_GB="999999999", SESSION_ARCHIVE_DIR=str(home / "elsewhere"))
@@ -136,16 +137,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # A second Ctrl-C, after the client left. It can stop the snapshot step it lands on. It never
     # stops the launcher: no traceback of its own, and the client's status still comes back.
+    (home / "morph-slow").write_text("")  # holds the index step open: the signal lands on a fast host too
     for gap in (0.1, 0.6):
         p = launch(WAITER)
         os.killpg(p.pid, signal.SIGINT)
         time.sleep(gap)
-        try:
-            os.killpg(p.pid, signal.SIGINT)
-        except ProcessLookupError:
-            pass  # the launcher was done already
+        os.killpg(p.pid, signal.SIGINT)
         _, err = p.communicate(timeout=30)
         assert p.returncode == 7 and b'agent-capture", line' not in err, (gap, p.returncode, err)
+    (home / "morph-slow").unlink()
 
     # A client that a signal killed: the status a shell gives, 128 plus the signal.
     p = launch(DIES)
