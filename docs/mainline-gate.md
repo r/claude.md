@@ -72,6 +72,11 @@ push all ask in a repo with someone else's commits. A heredoc is read three ways
 the old one, and with no body at all) and the strongest answer stands. Taking a reading away needs
 a reviewed change: each rewrite of a reading lost a case that the reading before it caught.
 
+Two limits, known and left (second security read, 2027-01-01). The scan of a command stops at its
+first ask: `git push origin main; rm -rf /` asks, it is not denied. More pushes ask now, so a push
+hides a later deny more often than before. Text nested more than about 490 levels (`$($(…))`) asks
+as too deep to read; before, the limit was about 985.
+
 `~/.claude/bin/waived` prints every push that passed. With nobody in the session, a push whose
 record cannot be written asks instead. A push spelled another way (`git -C DIR push`, a push inside
 a script) matches no allow rule: the guardrail reads it first and the classifier second, as before.
