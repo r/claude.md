@@ -1546,6 +1546,28 @@ def test_quotes_and_escapes_do_not_hide_what_a_push_does() -> None:
     for command in ("git push origin 'main' -o 'a;b'", "git push origin main>/dev/null",
                     "git push origin --receive-pack=/tmp/x topic", "git push origin topic --exec=/tmp/x"):
         assert verdict(command, "topic") == "ask", command
+    # A brace the shell expands, in an option or its value too, and one with a brace inside it.
+    for command in ("git push origin topic --{force,quiet}", "git push --al{l,l}", "git push origin -o {x,main}",
+                    "git push origin topic --{delete,quiet}", "git push origin {+main,+main:refs/heads/x{}}",
+                    "git push origin {+main,HEAD@{u}}", "git push origin topic{1..3}"):
+        assert verdict(command, "topic") == "ask", command
+    assert verdict("git push origin main --{force,quiet}", "main", "claude") == "ask"
+    # One long word must not stall the hook past its limit. The unit is the standard library's
+    # own time to split the same text, so a slow or loaded machine does not fail this.
+    import time
+    long_push = "git push origin topic <<< '{" + "," * 70000 + "'"
+    start = time.monotonic()
+    shlex.split(long_push)
+    unit = time.monotonic() - start
+    start = time.monotonic()
+    assert verdict(long_push, "topic") == "ask"
+    assert time.monotonic() - start < 10 * unit + 2, "the brace rule is quadratic on commas"
+    # A word decided at run time is judged as one, not by what its command holds. `$$` is the pid.
+    for command in ('git push origin "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"', 'git push origin "wip-$$"',
+                    'git push origin "$(git describe --tags --match \'v*\')"'):
+        for origin in ("claude", "solo"):
+            assert verdict(command, "main", origin) is None, (command, origin)
+    assert verdict("git push origin $$$'+main'", "main", "solo") == "ask"
     # Daily work stays free: a variable in braces, an upstream, a title, a redirect, a comment.
     for command, origin in (('git push -u origin "${BRANCH}"', "claude"), ('git push origin "v${VERSION}"', "solo"),
                             ("git push origin HEAD@{u}", "human"), ("git push origin fix/gate # not main", "human"),
@@ -1565,8 +1587,10 @@ def test_a_redirect_does_not_hide_who_reads_a_heredoc() -> None:
     """`2>&1` and `&>log` hold an `&` that ends no command. The reader is still the shell."""
     for opener in ("bash -s 2>&1 <<'EOF'", "bash 2>&1 <<EOF", "bash >&2 <<EOF", "bash &>/dev/null <<EOF",
                    "ssh host-a bash -s 2>&1 <<'EOF'", "sh 2>/dev/null 1>&2 <<EOF",
-                   "cat <<EOF 2>&1 | bash", "cat <<EOF |& ssh host-a bash -s"):
-        assert guardrail._feeds_a_shell(opener), opener
+                   "cat <<EOF 2>&1 | bash", "cat <<EOF |& ssh host-a bash -s",
+                   "cat <<EOF | bash&>/dev/null", "bash&>log <<EOF", "sh>&log <<EOF", "bash <&3- <<EOF",
+                   'bash <&"$in" <<EOF'):
+        assert guardrail._heredoc_reader(opener) == "shell", opener
         assert verdict(opener + "\ngit push origin main\nEOF") == "ask", opener
     for opener in ("python3 2>&1 <<EOF", "python3 &>/dev/null <<EOF", "python3 &> log <<EOF",
                    "python3 >&log <<EOF", "python3 &>>log <<EOF"):  # the file is no script for python
@@ -1574,12 +1598,30 @@ def test_a_redirect_does_not_hide_who_reads_a_heredoc() -> None:
     # A long run of digits must not stall the hook past its time limit.
     import time
     start = time.monotonic()
-    guardrail._feeds_a_shell("echo " + "7" * 30000 + " <<EOF")
+    guardrail._heredoc_reader("echo " + "7" * 30000 + " <<EOF")
     assert time.monotonic() - start < 2, "the redirect pattern is quadratic on digits"
     # What is data stays data, and a real `&` still ends a command.
     for opener in ("git commit -F - 2>&1 <<'EOF'", "cat > notes.md 2>&1 <<EOF", "bash build.sh & cat <<EOF"):
-        assert not guardrail._feeds_a_shell(opener), opener
+        assert guardrail._heredoc_reader(opener) == "", opener
+    # The line as written is read first, and its reader stands: python reads this body.
+    for opener in ("python3 <<EOF | sh>&log", "python3 - <<'EOF' 2>&1 | bash&>/dev/null"):
+        assert guardrail._heredoc_reader(opener) == "python", opener
+        assert verdict(opener + "\nimport os; os.system('git push --force origin main')\nEOF", "fix/gate") == "ask"
         assert verdict(opener + "\ngit push origin main\nEOF", "fix/gate") is None, opener
+
+
+def test_a_redirect_or_an_option_value_is_no_refspec() -> None:
+    """`git push origin 2>&1 | tail` names no branch: it pushes the current one, and that may be main.
+    So does `git push -o ci.skip origin`: `ci.skip` is the option's value, not the remote."""
+    for command in ("git push origin 2>&1 | tail -3", "git push origin > /tmp/log 2>&1", "git push origin >/dev/null",
+                    "git push -u origin 2>/dev/null", "git push --follow-tags origin 2>&1 | tail -3",
+                    "git push origin 2>&1", "git push -o ci.skip origin", "git push origin -o ci.skip",
+                    "git push --push-option ci.skip origin", "git push -u -o ci.skip origin 2>&1 | tail -3"):
+        assert verdict(command, "main") == "ask", command
+        assert verdict(command, None) == "ask", command  # the branch is not known
+        assert verdict(command, "fix/gate") is None, command
+    assert verdict("git push origin main > /tmp/log 2>&1", "fix/gate") == "ask"
+    assert verdict('git push origin fix/gate > "$LOG" 2>&1', "fix/gate") is None  # a file is no branch
 
 
 def test_a_shallow_clone_proves_nothing_about_who_owns_the_mainline() -> None:

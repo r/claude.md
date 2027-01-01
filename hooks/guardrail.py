@@ -201,9 +201,21 @@ def push_leased_only(segment: str) -> bool:
 PUSH_VALUE_OPTS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
 PUSH_REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 PUSH_SERVER_MERGE = re.compile(r"merge_request\.(?:merge_when_pipeline_succeeds|auto_merge)")
-# `{a,b}`, `{1..3}`, `*`, `?`, `[`: the shell or git turns one word into several names.
-# `${VAR}` and `@{u}` hold no comma and no `..`: each stays one word.
-PUSH_MANY_NAMES = re.compile(r"[*?\[]|\{[^{}]*(?:,|\.\.)[^{}]*\}")
+# `$'…'` or `$"…"`. In `$$'x'` the `$$` is the shell's pid and the quote is a plain one.
+PUSH_DOLLAR_QUOTE = re.compile(r"(?<!\$)(?:\$\$)*\$['\"]")
+
+
+def _expands(word: str) -> bool:
+    """`{a,b}` or `{1..3}`: the shell makes several words of this one.
+    `${VAR}` and `@{u}` hold no comma and no `..` after the brace: each stays one word."""
+    at = word.find("{")
+    return at >= 0 and ("," in word[at:] or ".." in word[at:])
+
+
+def _late(word: str) -> bool:
+    """Decided at run time, so the text of its `$(…)` names no branch: push_targets_default
+    judges such a word."""
+    return "$(" in word or "`" in word
 
 
 def push_odd_shape(segment: str) -> str | None:
@@ -217,7 +229,7 @@ def push_odd_shape(segment: str) -> str | None:
     if "push" not in tokens:
         return None
     try:
-        unread = "$'" in segment or '$"' in segment or not shlex.split(segment)
+        unread = bool(PUSH_DOLLAR_QUOTE.search(segment)) or not shlex.split(segment)
     except ValueError:
         unread = True
     if unread:
@@ -242,9 +254,11 @@ def push_odd_shape(segment: str) -> str | None:
             continue
         if not token.startswith("-"):
             words.append(token)
-    if any(PUSH_MANY_NAMES.search(word) for word in words):
+    rest = [t for t in tokens[at + 1 :] if not _late(t)]  # options and their values too
+    early = [word for word in words if not _late(word)]
+    if any(_expands(t) for t in rest) or any(c in word for word in early for c in "*?["):
         return "a word of it has a brace or a wildcard, so it may name other branches"
-    if any(("<" in word or ">" in word) and not REDIRECT.match(word) for word in words):
+    if any(("<" in word or ">" in word) and not REDIRECT.match(word) for word in early):
         return "a redirect is attached to a word of it: put a space before `>`"
     if words and not PUSH_REMOTE_NAME.match(words[0]):
         return "its destination is a URL, a path or an expanded word, not a remote of this repo"
@@ -270,17 +284,19 @@ def push_targets_default(segment: str, branch_of: BranchFn) -> bool:
 
     Explicit refspecs are read from the command; a bare push (or a HEAD
     refspec) is resolved via branch_of(). Unknown branch => True — when we
-    can't tell, the push might be the mainline, so we ask. Option values
-    passed as separate tokens can be misparsed as refspecs; that only adds
-    candidates, i.e. errs toward asking, never toward silence.
+    can't tell, the push might be the mainline, so we ask. A redirect and an
+    option's value (`-o ci.skip`) are no refspec. Until 2027-01-01 each was
+    read as one: `git push origin 2>&1` and `git push -o ci.skip origin` on
+    main looked like a push of some other branch, and passed.
     """
     tokens = _words(segment)
     if "push" not in tokens:
         return True  # regex matched but shape is odd — err toward asking
-    rest = tokens[tokens.index("push") + 1 :]
+    rest = _split_redirects(tokens[tokens.index("push") + 1 :])[0]
     if any(t in {"--all", "--branches", "--mirror"} for t in rest):
         return True
-    positional = [t for t in rest if not t.startswith("-")]
+    positional = [t for i, t in enumerate(rest)
+                  if not t.startswith("-") and (i == 0 or rest[i - 1] not in PUSH_VALUE_OPTS)]
     refspecs = positional[1:]  # first positional is the remote
     if not refspecs:
         branch = branch_of()  # bare push: the current branch is the target
@@ -352,8 +368,10 @@ AMP_DUP = re.compile(r"\d{0,3}[<>]&(?:\d{1,3}|-)(?![^\s;&|<>])")
 
 def _no_amp_redirects(text: str) -> str:
     """The same line with no `&` inside a redirect, so a split at `&` cuts commands only.
-    `&>log` and `>&log` become `>log`: the file stays a redirect's target, not a word."""
-    return AMP_DUP.sub(" ", text).replace("|&", "|").replace("&>", ">").replace(">&", ">")
+    `&>log` and `>&log` become ` >log`: the file stays a redirect's target, and the blank
+    keeps the word before it whole (`bash&>log`)."""
+    text = AMP_DUP.sub(" ", text).replace("|&", "|")
+    return text.replace("&>", " >").replace(">&", " >").replace("<&", " <")
 HEREDOC_WORD = r"-?\s*(?:'[^']+'|\"[^\"]+\"|\\?[^\s;&|<>()]+)"
 PIPED_ON = re.compile(HEREDOC_WORD + r"[^|;&\n]*\|(?!\|)([^|;&\n]*)")
 COMPOUND_END = {"done", "fi", "esac", "}", ")"}
@@ -367,8 +385,9 @@ def _shell_in(segment: str) -> bool:
     return any(word.strip("(){}").rsplit("/", 1)[-1] in SHELLS for word in words)
 
 
-def _feeds_a_shell(line: str) -> bool:
+def _feeds_a_shell(line: str, clean: Callable[[str], str] = str) -> bool:
     """True when a heredoc on this line is read by a shell, so its body runs.
+    `clean` rewrites the text on each side of the operator before it is read.
 
     `bash <<EOF`, `ssh host bash -s <<'EOF'`, `docker exec -i c sh <<EOF`: the
     body is commands, and the rules apply to each of its lines as to any other
@@ -389,7 +408,7 @@ def _feeds_a_shell(line: str) -> bool:
     body fed to `while read l; do eval "$l"; done`. _segments skips those bodies.
     """
     for op in HEREDOC_OP.finditer(line):
-        head, tail = _no_amp_redirects(line[: op.start()]), _no_amp_redirects(line[op.end():])
+        head, tail = clean(line[: op.start()]), clean(line[op.end():])
         segments = SEGMENT.split(head)
         last = WRAPPER.sub("", segments[-1].strip()).split()
         compound = (not last or last[0] in COMPOUND_END or last[0].startswith(("}", ")", "("))
@@ -403,19 +422,31 @@ def _feeds_a_shell(line: str) -> bool:
 
 
 def _heredoc_reader(line: str) -> str:
-    """Who reads the heredoc this line opens: "shell", "python" or "" (data)."""
-    if _feeds_a_shell(line):
-        return "shell"
-    head = SEGMENT.split(_no_amp_redirects(line.split("<<", 1)[0]))[-1]
-    words = _unwrap(_split_redirects(_tokens(head))[0])
+    """Who reads the heredoc this line opens: "shell", "python" or "" (data).
+
+    The line is read as written first, and a reader found there stands: until 2027-01-01 that
+    was the only reading. A line that reads as data is read once more with no `&` inside a
+    redirect (`bash -s 2>&1 <<EOF`). So the second reading adds a reader and changes none."""
+    before = line.split("<<", 1)[0]
+    for clean in (str, _no_amp_redirects):
+        if _feeds_a_shell(line, clean):
+            return "shell"
+        if _python_reads(clean(before)):
+            return "python"
+    return ""
+
+
+def _python_reads(before: str) -> bool:
+    """The command that ends this text is python, with no program of its own to run."""
+    words = _unwrap(_split_redirects(_tokens(SEGMENT.split(before)[-1]))[0])
     if not words or not PYTHON_WORD.match(words[0].rsplit("/", 1)[-1]):
-        return ""
+        return False
     for word in words[1:]:
         if word in {"-c", "-m"}:
-            return ""  # the code is the argument; the body is that code's stdin
+            return False  # the code is the argument; the body is that code's stdin
         if word == "-" or not word.startswith("-"):
-            return "python" if word == "-" else ""
-    return "python"  # `python3 <<EOF`: no file, so the body is the program
+            return word == "-"
+    return True  # `python3 <<EOF`: no file, so the body is the program
 
 
 def _command_lines(command: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:

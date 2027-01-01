@@ -61,6 +61,10 @@ classifier used to:
 | A push option that makes the server merge (`merge_request.merge_when_pipeline_succeeds`) | asks |
 | Lands on main | the three answers above |
 
+A push that names no branch lands on the current one. A redirect names none, and neither does an
+option's value: `git push origin 2>&1 | tail` and `git push -o ci.skip origin` on main are pushes of
+main. Until 2027-01-01 the `2>&1` and the `ci.skip` were read as names, and both pushes passed.
+
 `~/.claude/bin/waived` prints every push that passed. With nobody in the session, a push whose
 record cannot be written asks instead. A push spelled another way (`git -C DIR push`, a push inside
 a script) matches no allow rule: the guardrail reads it first and the classifier second, as before.
