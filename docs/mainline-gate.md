@@ -65,6 +65,13 @@ A push that names no branch lands on the current one. A redirect names none, and
 option's value: `git push origin 2>&1 | tail` and `git push -o ci.skip origin` on main are pushes of
 main. Until 2027-01-01 the `2>&1` and the `ci.skip` were read as names, and both pushes passed.
 
+A push is read twice: as the words git gets, and cut at blanks alone, which was the only reading
+until 2027-01-01. It is free only when both readings say so. Some false alarms of the old reading
+stay for that reason: a quoted remote (`"origin"`), a quoted `-C` directory, and `> "$LOG"` after a
+push all ask in a repo with someone else's commits. A heredoc is read three ways (today's reading,
+the old one, and with no body at all) and the strongest answer stands. Taking a reading away needs
+a reviewed change: each rewrite of a reading lost a case that the reading before it caught.
+
 `~/.claude/bin/waived` prints every push that passed. With nobody in the session, a push whose
 record cannot be written asks instead. A push spelled another way (`git -C DIR push`, a push inside
 a script) matches no allow rule: the guardrail reads it first and the classifier second, as before.

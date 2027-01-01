@@ -1580,7 +1580,6 @@ def test_quotes_and_escapes_do_not_hide_what_a_push_does() -> None:
                     "git push origin @:refs/heads/fix/gate"):
         assert verdict(command, "fix/gate") is None, command
     assert verdict("git push origin @:main", "fix/gate") == "ask"
-    assert guardrail.push_repo_dir("git -C '/srv/my app' push origin main", "/x") == "/srv/my app"
 
 
 def test_a_redirect_does_not_hide_who_reads_a_heredoc() -> None:
@@ -1621,7 +1620,48 @@ def test_a_redirect_or_an_option_value_is_no_refspec() -> None:
         assert verdict(command, None) == "ask", command  # the branch is not known
         assert verdict(command, "fix/gate") is None, command
     assert verdict("git push origin main > /tmp/log 2>&1", "fix/gate") == "ask"
-    assert verdict('git push origin fix/gate > "$LOG" 2>&1', "fix/gate") is None  # a file is no branch
+
+
+def test_the_reading_before_2027_still_counts() -> None:
+    """Each new way to read a push or a heredoc lost a case the way before it caught (a security
+    review, 2027-01-01: six classes). So a push is read twice and a heredoc three times, and the
+    strongest answer stands. The way before 2027 cut a push at blanks alone and read `2>&1 <<EOF`
+    as data."""
+    note = "ssh host 'cat > notes.txt' {}<<'EOF'\ndon't forget\nEOF\n{}"
+    for command, branch in (
+        ("git push origin >> $(git rev-parse --show-toplevel)/push.log 2>&1", "main"),
+        ("git push origin > $(mktemp -t push)", "main"),
+        ("git push origin -o $(echo ci.skip)", "main"),
+        ("git push origin -o -o main", "feat"),  # git reads the second `-o` as the value
+        ("git push origin -o '>' main", "feat"),
+        ("git push origin -o '>' --all", "feat"),
+        ('git push origin "$(git rev-parse HEAD)":main>/dev/null', "feat"),
+        ('git push origin "$(echo HEAD:main)"', "feat"),
+        ("git push origin \"$(sed -n 's/^push: //p' release.cfg)\"", "feat"),
+        ("git push origin 2\\>x:main", "feat"),  # a branch named `2>x` is a legal one
+        (note.format("2>&1 ", "git push origin main"), "feat"),
+        (note.format("2>&1 ", "git push --force origin feat"), "feat"),
+        ("cat <<'EOF' 2>&1 | grep -v sh\nit's done\nEOF\ngit push origin main", "feat"),
+        # False alarms of the old reading. They stay: taking one away is a change a reader must see.
+        ('git push origin fix/gate > "$LOG" 2>&1', "fix/gate"),
+        ('git push "origin" fix/gate', "fix/gate"),
+    ):
+        assert verdict(command, branch) == "ask", command
+    for origin in ("human", "solo"):  # a force and a deletion ask in every repo
+        assert verdict('git push origin "$(echo +HEAD:feat)"', "feat", origin) == "ask", origin
+        assert verdict('git push origin "$(echo :feat)"', "feat", origin) == "ask", origin
+    # The apostrophe in a body that is kept as commands opened a quote over every line after it.
+    assert verdict(note.format("2>&1 ", "rm -rf /"), "feat") == "deny"
+    assert verdict("bash -s 2>&1 <<'EOF'\nrm -rf /\nEOF", "feat") == "deny"  # the gain of the new reading
+    # The third reading: no body at all. The lines after the closing word run whoever reads the body.
+    assert verdict(note.format("", "rm -rf /"), "feat") == "deny"
+    assert verdict("bash <<'EOF'\necho it's\nEOF\ngit push origin main", "feat") == "ask"
+    assert verdict("bash <<'EOF'\necho it's\nEOF\ngit push origin feat", "feat") is None
+    # `-C` names a repo only when both readings agree on it.
+    assert guardrail.push_repo_dir("git -C /srv/app push origin main", "/x") == "/srv/app"
+    for segment in ('git -C "/srv/app" push origin main', "git '-C' /srv/app push origin main",
+                    "git -C '/srv/my app' push origin main"):
+        assert guardrail.push_repo_dir(segment, "/x") is None, segment
 
 
 def test_a_shallow_clone_proves_nothing_about_who_owns_the_mainline() -> None:

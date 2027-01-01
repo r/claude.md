@@ -155,15 +155,22 @@ def _words(segment: str) -> list[str]:
         return segment.split()
 
 
-def push_repo_dir(segment: str, cwd: str) -> str:
-    """The repo a `git … push` acts on: its -C directory, else the session cwd."""
-    tokens = _words(segment)
-    if "push" in tokens:
-        tokens = tokens[: tokens.index("push")]
-    for i, token in enumerate(tokens[:-1]):
-        if token == "-C":
-            return tokens[i + 1]
-    return cwd or "."
+def _readings(segment: str) -> tuple[list[str], list[str]]:
+    """A push, read twice: as the words git gets, and cut at blanks alone. The second was the only
+    reading until 2027-01-01. Each new reading since then lost a case the old one caught
+    (`-o -o main`, `"$(echo +HEAD:x)"`), so a push is free only when both readings say so."""
+    return _words(segment), segment.split()
+
+
+def push_repo_dir(segment: str, cwd: str) -> str | None:
+    """The repo a `git … push` acts on: its -C directory, else the session cwd.
+    None when the two readings disagree (`-C "/srv/app"`, `'-C' /srv/app`): no repo is sure."""
+    found = []
+    for tokens in _readings(segment):
+        if "push" in tokens:
+            tokens = tokens[: tokens.index("push")]
+        found.append(next((tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t == "-C"), cwd or "."))
+    return found[0] if found[0] == found[1] else None
 
 
 def push_rewrites(segment: str) -> bool:
@@ -172,7 +179,10 @@ def push_rewrites(segment: str) -> bool:
     (`-d`, `--delete`, `:branch`), `--mirror` or `--prune`. A plain push cannot
     rewrite the remote: the server refuses anything that is not a fast-forward.
     An option's value read as a refspec only errs toward True, toward asking."""
-    tokens = _words(segment)
+    return any(_rewrites(tokens) for tokens in _readings(segment))
+
+
+def _rewrites(tokens: list[str]) -> bool:
     rest = tokens[tokens.index("push") + 1 :] if "push" in tokens else tokens
     for token in rest:
         if token.startswith("--"):
@@ -188,9 +198,11 @@ def push_rewrites(segment: str) -> bool:
 
 def push_leased_only(segment: str) -> bool:
     """True if `--force-with-lease` is the only thing here that can rewrite."""
-    tokens = _words(segment)
-    kept = [t for t in tokens if not t.startswith(("--force-with-lease", "--force-if-includes"))]
-    return len(kept) != len(tokens) and not push_rewrites(" ".join(shlex.quote(t) for t in kept))
+    for tokens in _readings(segment):
+        kept = [t for t in tokens if not t.startswith(("--force-with-lease", "--force-if-includes"))]
+        if len(kept) == len(tokens) or _rewrites(kept):
+            return False
+    return True
 
 
 # `Bash(git push:*)` is an allow rule (2026-12-31), so no classifier and no
@@ -225,44 +237,55 @@ def push_odd_shape(segment: str) -> str | None:
     option's value; an option may follow it. A remote's name is letters, digits, `.`, `_` and `-`;
     anything else (a URL, a path, a quoted or expanded word) is not read as one.
     That errs toward asking."""
-    tokens = _words(segment)
-    if "push" not in tokens:
-        return None
-    try:
-        unread = bool(PUSH_DOLLAR_QUOTE.search(segment)) or not shlex.split(segment)
-    except ValueError:
-        unread = True
-    if unread:
-        return "its quoting is not read here (`$'…'`, or a quote left open)"
+    tokens, plain = _readings(segment)
+    old = _push_names(plain, segment) if "push" in plain else (None, [])
+    words: list[str] = []
+    if "push" in tokens:
+        try:
+            unread = bool(PUSH_DOLLAR_QUOTE.search(segment)) or not shlex.split(segment)
+        except ValueError:
+            unread = True
+        if unread:
+            return "its quoting is not read here (`$'…'`, or a quote left open)"
+        odd, words = _push_names(tokens, segment)
+        if odd:
+            return odd
+        rest = [t for t in tokens[tokens.index("push") + 1 :] if not _late(t)]  # options and values too
+        early = [word for word in words if not _late(word)]
+        if any(_expands(t) for t in rest) or any(c in word for word in early for c in "*?["):
+            return "a word of it has a brace or a wildcard, so it may name other branches"
+        if any(("<" in word or ">" in word) and not REDIRECT.match(word) for word in early):
+            return "a redirect is attached to a word of it: put a space before `>`"
+    if old[0]:
+        return old[0]
+    if any(names and not PUSH_REMOTE_NAME.match(names[0]) for names in (words, old[1])):
+        return "its destination is a URL, a path or an expanded word, not a remote of this repo"
+    return None
+
+
+def _push_names(tokens: list[str], segment: str) -> tuple[str | None, list[str]]:
+    """One reading of a push: why its options make it odd (or None), then its remote and refspecs."""
     at = tokens.index("push")
     if "-c" in tokens[:at]:
-        return "it overrides git's configuration for this one push (`-c`)"
+        return "it overrides git's configuration for this one push (`-c`)", []
     if PUSH_SERVER_MERGE.search(segment):
-        return "it asks the server to merge the branch by itself"
-    words: list[str] = []  # the remote, then the refspecs
+        return "it asks the server to merge the branch by itself", []
+    words: list[str] = []
     skip = False
     for token in tokens[at + 1 :]:
         if skip:
             skip = False
             continue
         if token.startswith(("--receive-pack", "--exec")):
-            return "it names the program the far end runs (`--receive-pack`)"
+            return "it names the program the far end runs (`--receive-pack`)", words
         if token.startswith("--repo"):
-            return "it names its destination with `--repo`, not as a remote of this repo"
+            return "it names its destination with `--repo`, not as a remote of this repo", words
         if token in PUSH_VALUE_OPTS:
             skip = True
             continue
         if not token.startswith("-"):
             words.append(token)
-    rest = [t for t in tokens[at + 1 :] if not _late(t)]  # options and their values too
-    early = [word for word in words if not _late(word)]
-    if any(_expands(t) for t in rest) or any(c in word for word in early for c in "*?["):
-        return "a word of it has a brace or a wildcard, so it may name other branches"
-    if any(("<" in word or ">" in word) and not REDIRECT.match(word) for word in early):
-        return "a redirect is attached to a word of it: put a space before `>`"
-    if words and not PUSH_REMOTE_NAME.match(words[0]):
-        return "its destination is a URL, a path or an expanded word, not a remote of this repo"
-    return None
+    return None, words
 
 
 PUSH_ODD_HINT = (
@@ -287,17 +310,21 @@ def push_targets_default(segment: str, branch_of: BranchFn) -> bool:
     can't tell, the push might be the mainline, so we ask. A redirect and an
     option's value (`-o ci.skip`) are no refspec. Until 2027-01-01 each was
     read as one: `git push origin 2>&1` and `git push -o ci.skip origin` on
-    main looked like a push of some other branch, and passed.
+    main looked like a push of some other branch, and passed. That reading
+    still runs beside this one (see _readings), and either can say True.
     """
-    tokens = _words(segment)
-    if "push" not in tokens:
+    tokens, plain = _readings(segment)
+    if "push" not in tokens or "push" not in plain:
         return True  # regex matched but shape is odd — err toward asking
     rest = _split_redirects(tokens[tokens.index("push") + 1 :])[0]
+    named = [t for i, t in enumerate(rest) if i == 0 or rest[i - 1] not in PUSH_VALUE_OPTS]
+    return _lands_on_default(named, branch_of) or _lands_on_default(plain[plain.index("push") + 1 :], branch_of)
+
+
+def _lands_on_default(rest: list[str], branch_of: BranchFn) -> bool:
     if any(t in {"--all", "--branches", "--mirror"} for t in rest):
         return True
-    positional = [t for i, t in enumerate(rest)
-                  if not t.startswith("-") and (i == 0 or rest[i - 1] not in PUSH_VALUE_OPTS)]
-    refspecs = positional[1:]  # first positional is the remote
+    refspecs = [t for t in rest if not t.startswith("-")][1:]  # first positional is the remote
     if not refspecs:
         branch = branch_of()  # bare push: the current branch is the target
         return branch is None or branch in DEFAULT_BRANCHES
@@ -421,14 +448,14 @@ def _feeds_a_shell(line: str, clean: Callable[[str], str] = str) -> bool:
     return False
 
 
-def _heredoc_reader(line: str) -> str:
+def _heredoc_reader(line: str, again: bool = True) -> str:
     """Who reads the heredoc this line opens: "shell", "python" or "" (data).
 
     The line is read as written first, and a reader found there stands: until 2027-01-01 that
-    was the only reading. A line that reads as data is read once more with no `&` inside a
-    redirect (`bash -s 2>&1 <<EOF`). So the second reading adds a reader and changes none."""
+    was the only reading. With `again`, a line that reads as data is read once more with no `&`
+    inside a redirect (`bash -s 2>&1 <<EOF`)."""
     before = line.split("<<", 1)[0]
-    for clean in (str, _no_amp_redirects):
+    for clean in (str, _no_amp_redirects)[: 1 + again]:
         if _feeds_a_shell(line, clean):
             return "shell"
         if _python_reads(clean(before)):
@@ -449,7 +476,16 @@ def _python_reads(before: str) -> bool:
     return True  # `python3 <<EOF`: no file, so the body is the program
 
 
-def _command_lines(command: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+# A kept body joins the lines after it: one apostrophe in it opens a quote over all of them, and
+# no rule reads a quoted command. So _Scan.text judges three readings and the strongest answer
+# stands: (again, inner) = the reading of today, the only reading until 2027-01-01, and no shell
+# body at all (the lines after the closing word run, whoever reads the body).
+HEREDOC_READINGS = ((True, True), (False, True), (True, False))
+
+
+def _command_lines(
+    command: str, again: bool = True, inner: bool = True
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """The lines of a command or a script that run, with their line numbers.
 
     Returns (lines, python_bodies). The engine judges every line as a command.
@@ -490,7 +526,9 @@ def _command_lines(command: str) -> tuple[list[tuple[int, str]], list[tuple[int,
             continue
         kept.append((number, line))
         pending = _heredoc_starts(line)
-        reader = _heredoc_reader(line) if pending else ""
+        reader = _heredoc_reader(line, again) if pending else ""
+        if reader == "shell" and not inner:
+            reader = ""
     if reader == "python" and body:
         bodies.append((body_start, "\n".join(body)))
 
@@ -1638,8 +1676,30 @@ class _Scan:
         `script` is the file this code came from, for `$(dirname "$0")`; it is
         `where` for a shell file and the Python file for the commands it runs.
         """
-        script = script or where
-        lines, python_bodies = _command_lines(command)
+        found: Hit | None = None
+        read: list[object] = []
+        for again, inner in HEREDOC_READINGS:
+            parsed = _command_lines(command, again, inner)
+            if parsed in read:
+                continue
+            read.append(parsed)
+            hit = self.lines(parsed, depth, where, cwd, script or where, known)
+            if hit and hit[0] == "deny":
+                return hit
+            found = found or hit
+        return found
+
+    def lines(
+        self,
+        parsed: tuple[list[tuple[int, str]], list[tuple[int, str]]],
+        depth: int,
+        where: str | None,
+        cwd: str | None,
+        script: str | None,
+        known: dict[str, str] | None,
+    ) -> Hit | None:
+        """Judge one reading of shell text: its lines that run, and its Python bodies."""
+        lines, python_bodies = parsed
         changed: set[str] = set()  # files an earlier step here may have rewritten
         # NAME=value set earlier, when knowable; a `$(…)` starts from its caller's
         names: dict[str, str] = dict(known or {})
@@ -2051,7 +2111,10 @@ def _git_origin_resolver(cwd: str) -> OriginFn:
 
         # A relative `git -C sub push` is relative to the cwd the push runs in,
         # which for a script that cd's is not the hook's own cwd.
-        directory = os.path.join(cwd, push_repo_dir(segment, cwd))
+        target = push_repo_dir(segment, cwd)
+        if target is None:
+            return None
+        directory = os.path.join(cwd, target)
         if directory not in cache:
             cache[directory] = _repo_origin(directory)
         return cache[directory]
