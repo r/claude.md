@@ -35,6 +35,7 @@ for name in ("traces", "metrics", "logs"):
     req = urllib.request.Request(base + "/v1/" + name, data=b"{}", headers={"Content-Type":"application/json"})
     with urllib.request.urlopen(req, timeout=5) as res:
         assert res.status == 200
+print(json.dumps({"result": "ok"}))
 sys.exit(7 if "codex" in sys.argv[0] else 0)
 '''
 WAITER = r'''#!/usr/bin/env python3
@@ -43,6 +44,16 @@ signal.signal(signal.SIGINT, lambda *_: sys.exit(7))
 (pathlib.Path.home() / "waiting").write_text("")
 time.sleep(20)
 sys.exit(9)
+'''
+DIES = r'''#!/usr/bin/env python3
+import pathlib, signal, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+(pathlib.Path.home() / "waiting").write_text("")
+time.sleep(20)
+'''
+DEAF = r'''#!/usr/bin/env python3
+import pathlib, signal
+(pathlib.Path.home() / "inherited").write_text(str(signal.getsignal(signal.SIGINT) == signal.SIG_IGN))
 '''
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -56,6 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run([BIN / "agent-capture", client, "test prompt"], capture_output=True, env=env, timeout=30)
         assert r.returncode == expected, r.stderr
         assert b"synthetic text" not in r.stderr + r.stdout
+        assert json.loads(r.stdout) == {"result": "ok"}, r.stdout
     folder = home / ".local/share/agent-capture"
     assert len(list((folder / "archive").rglob("*.jsonl"))) == 2
     assert (folder.stat().st_mode & 0o777) == 0o700
@@ -66,7 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # A step that fails is reported, and the steps after it still run: the index is refreshed.
     (folder / "morph").mkdir(mode=0o700)
     (folder / "morph" / ".morph").mkdir()
-    (home / "morph").write_text("#!/bin/sh\necho called >> \"$HOME/morph-called\"\necho id\n")
+    (home / "morph").write_text("#!/bin/sh\n[ -e \"$HOME/morph-broken\" ] && exit 1\n"
+                                "echo called >> \"$HOME/morph-called\"\necho id\n")
     (home / "morph").chmod(0o700)
     full = dict(env, SESSION_ARCHIVE_MIN_FREE_GB="999999999", SESSION_ARCHIVE_DIR=str(home / "elsewhere"))
     r = subprocess.run([BIN / "agent-capture", "snapshot"], capture_output=True, env=full, timeout=30)
@@ -76,24 +89,75 @@ with tempfile.TemporaryDirectory() as tmp:
     # A snapshot that fails says so, and the client's own exit status still comes back.
     r = subprocess.run([BIN / "agent-capture", "codex", "test prompt"], capture_output=True, env=full, timeout=30)
     assert r.returncode == 7 and b"snapshot" in r.stderr, r.stderr
+    # The client's stdout is the client's alone: a caller reads it as one JSON object. What the
+    # launcher and its snapshot steps say, the index's summary too, goes to stderr.
+    assert json.loads(r.stdout) == {"result": "ok"}, r.stdout
+    assert b"imported 0" in r.stderr, r.stderr
+
+    # Each of the four limits reaches the tool that reads it. The two sessions are old enough to index.
+    old = time.time() - 10 * 3600
+    for source in (home / ".claude/projects/demo/one.jsonl", home / ".codex/sessions/rollout-test.jsonl"):
+        os.utime(source, (old, old))
+    for limit, value, said in (("SESSION_ARCHIVE_HOST_MAX_GB", "0", b"over its cap"),
+                               ("MORPH_IMPORT_FLOOR_GB", "999999999", b"stopped: under"),
+                               ("MORPH_IMPORT_MAX_MB", "0.000001", b"skipped 2 as too large")):
+        r = subprocess.run([BIN / "agent-capture", "snapshot", "--codex"], capture_output=True,
+                           env=dict(env, **{limit: value}), timeout=30)
+        assert said in r.stdout + r.stderr, (limit, r.stdout, r.stderr)
+
+    # An index that fails is a failed snapshot. Only "another run holds it" is fine.
+    (home / "morph-broken").write_text("")
+    r = subprocess.run([BIN / "agent-capture", "snapshot", "--codex"], capture_output=True, env=env, timeout=30)
+    assert r.returncode != 0 and b"morph-import" in r.stderr, (r.returncode, r.stderr)
+    (home / "morph-broken").unlink()
 
     def refreshes():
         return (home / "morph-called").read_text().count("called")
 
+    def launch(client):
+        (home / "codex").write_text(client)
+        (home / "waiting").unlink() if (home / "waiting").exists() else None
+        p = subprocess.Popen([BIN / "agent-capture", "codex", "test prompt"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env, start_new_session=True,
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        deadline = time.monotonic() + 20
+        while not (home / "waiting").exists() and p.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return p
+
     # Ctrl-C goes to the client and to the launcher. The client's answer still comes back,
     # and the snapshot still runs.
-    (home / "codex").write_text(WAITER)
     seen = refreshes()
-    p = subprocess.Popen([BIN / "agent-capture", "codex", "test prompt"], stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, env=env, start_new_session=True,
-                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-    deadline = time.monotonic() + 20
-    while not (home / "waiting").exists() and p.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.05)
+    p = launch(WAITER)
     os.killpg(p.pid, signal.SIGINT)
     _, err = p.communicate(timeout=30)
     assert p.returncode == 7 and b"Traceback" not in err, (p.returncode, err)
     assert refreshes() > seen, err
+
+    # A second Ctrl-C, after the client left. It can stop the snapshot step it lands on. It never
+    # stops the launcher: no traceback of its own, and the client's status still comes back.
+    for gap in (0.1, 0.6):
+        p = launch(WAITER)
+        os.killpg(p.pid, signal.SIGINT)
+        time.sleep(gap)
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass  # the launcher was done already
+        _, err = p.communicate(timeout=30)
+        assert p.returncode == 7 and b'agent-capture", line' not in err, (gap, p.returncode, err)
+
+    # A client that a signal killed: the status a shell gives, 128 plus the signal.
+    p = launch(DIES)
+    os.killpg(p.pid, signal.SIGINT)
+    _, err = p.communicate(timeout=30)
+    assert p.returncode == 130, (p.returncode, err)
+
+    # A caller that ignores Ctrl-C (a background job) still hands that to the client.
+    (home / "codex").write_text(DEAF)
+    r = subprocess.run([BIN / "agent-capture", "codex", "test prompt"], capture_output=True, env=env, timeout=30,
+                       preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+    assert r.returncode == 0 and (home / "inherited").read_text() == "True", r.stderr
 
     # Another run holds the index: it does the work, and this snapshot has not failed.
     with open(folder / "morph" / ".morph-import" / "lock", "w") as held:
@@ -108,4 +172,4 @@ with tempfile.TemporaryDirectory() as tmp:
     seen = refreshes()
     r = subprocess.run([copy / "agent-capture", "snapshot"], capture_output=True, env=env, timeout=30)
     assert r.returncode != 0 and refreshes() > seen, r.stderr
-print("ok - session launch, dedicated loopback, private snapshot, disk limits, exit status and Ctrl-C")
+print("ok - session launch, dedicated loopback, private snapshot, clean stdout, disk limits, exit status and Ctrl-C")

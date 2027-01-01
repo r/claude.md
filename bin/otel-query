@@ -214,6 +214,13 @@ def is_metric_logql(q: str) -> bool:
 # --- I/O -----------------------------------------------------------------------
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The read token goes to the configured host only: a 3xx answer is an error, not a second request."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
 def fetch(url: str, cfg: Dict[str, str], timeout: float = 30.0) -> Any:
     token = cfg.get("OTEL_QUERY_TOKEN", "")
     if not token:
@@ -221,12 +228,13 @@ def fetch(url: str, cfg: Dict[str, str], timeout: float = 30.0) -> Any:
     req = urllib.request.Request(
         url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"}
     )
-    ctx = None
+    handlers: List[Any] = [NoRedirect]
     if url.startswith("https://"):
         ca = cfg.get("OTEL_QUERY_CA")
         ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8") or "null")
     except urllib.error.HTTPError as e:
         e.close()

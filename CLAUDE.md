@@ -31,7 +31,9 @@ Never cut validation at trust boundaries, data-loss handling, security or access
 1. Gate green for what ran here. `fixed` needs a test that failed first, else `unproven`.
    Never loosen a check to pass.
 2. You ran the real thing and looked. Capture screens.
-3. A reader that did not write it reviewed the diff. Use `/code-review` when available.
+3. A reader that did not write it reviewed the diff. Use `/code-review` when available, and
+   `/security-review` too for a trust boundary (auth, input, secrets, a fetch, a dependency, an
+   agent's tools). Run both unasked.
 4. For a screen, the `ui-craft` check passed.
 
 End with `Not checked:` and every missing check, including unavailable review.

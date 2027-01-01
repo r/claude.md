@@ -25,6 +25,8 @@ before using sensitive data. The launcher keeps prompt logging off in its own OT
 Raw text remains available in the separate transcript archive.
 
 On normal exit the launcher prints counts for the three paths and runs a local snapshot.
+The counts and every line of the snapshot go to stderr. Stdout holds the client's output alone,
+so a caller can parse it (`--output-format json`).
 The first snapshot also copies earlier sessions. A kill can miss that step. Recover from
 the client's files with `bin/agent-capture snapshot --codex` or omit `--codex` for Claude alone.
 A snapshot reads the default Claude and seat folders plus the selected Codex home. If you use
@@ -35,8 +37,12 @@ It keeps four disk limits from your environment: `SESSION_ARCHIVE_MIN_FREE_GB`,
 A snapshot runs every step, then exits non-zero if one failed. A file that another live session
 adds between the sweep and the check is such a failure, and the next snapshot takes it.
 An index that another snapshot holds is not a failure. After a session, a failed snapshot prints
-the reason and the client's exit status still returns. Ctrl-C goes to the client; the launcher
-waits for it and then takes the snapshot.
+the reason and the client's exit status still returns. A client that a signal killed returns 128
+plus the signal number, as a shell reports it. Ctrl-C goes to the client; the launcher
+waits for it and then takes the snapshot. A second Ctrl-C after the client left stops the snapshot
+step that is running. The launcher prints `snapshot not complete`, runs the steps that remain and
+still returns the client's exit status. The next snapshot takes what that one left. A sweep also
+removes a partial copy (`NAME.part-PID`) that a killed run left, once no live process has that PID.
 
 The local directory is **`~/.local/share/agent-capture/`**, owner-only. Keep it off shared drives.
 
@@ -46,7 +52,10 @@ The local directory is **`~/.local/share/agent-capture/`**, owner-only. Keep it 
 | `archive/` | Original bytes retained across rewrites | Stops at 300 GB per host or under 20 GB free by default |
 | `morph/` | Optional derived index of settled sessions | Import stops under 20 GB free and skips traces over 256 MiB by default |
 
-File permissions are the local boundary. **Raw sessions can contain credentials, personal data,
+File permissions are the local boundary for the files. The loopback receiver has no credential:
+**any local process can write to it.** Such a process can add batches, push the owner's oldest
+pending batches out at the cap and, with a forwarder, have its own data sent upstream under the
+owner's token. **Raw sessions can contain credentials, personal data,
 code and tool output.** There is no content scrubber or encryption layer in the archive. Never
 commit it, attach it to a support ticket or enable sync casually. Disabling the launcher leaves
 existing records intact. The normal client and its own history settings are independent.
@@ -69,7 +78,9 @@ bin/agent-capture status
 From the store directory, `morph session list` shows imported runs. Only use
 `morph session show --with-trace HASH` in a private terminal. Import waits six hours after
 the last write. An unchanged file is skipped. A resumed or replaced session may produce
-a new version. Use the source path and session ID to correlate with exported telemetry.
+a new version. A session that cannot be read fails alone: the summary names it, the run exits 1
+and the other sessions are still imported.
+Use the source path and session ID to correlate with exported telemetry.
 A session ID and a trace ID refer to different things. One session can have many turn traces.
 
 The Codex reader indexes response messages and pairs tool calls and results by call ID.
@@ -157,21 +168,33 @@ curl -fsS http://127.0.0.1:4318/status
    prompt, use one harmless tool and exit normally. Wait for exporter shutdown.
 2. Confirm `received` increases for logs, metrics and traces. A zero points to a missing
    exporter, unsupported client path or overridden destination. A version check produces no turn.
-3. For forwarding, check `forwarded`, `pending` and `dead`. Counters reset at restart.
+3. For forwarding, check `forwarding`, `forwarded`, `pending` and `dead`. Counters reset at restart.
    Confirm a matching event and turn trace in the backend via [OTEL-QUERY.md](OTEL-QUERY.md).
 4. Verify the archive and check the same session in the private reader after settling.
 
 The receiver accepts JSON or protobuf, with optional gzip, up to 32 MiB per request.
 It returns success after a local write. It replays the encoded bytes with the original encoding.
+It closes a connection that stays silent for 10 seconds.
 Any 2xx reply counts as delivered. The queue stays whole on a connection failure, a redirect,
-HTTP 401, 403, 407, 408, 429 and every 5xx: those describe the upstream, and the next cycle
-tries again. Another 4xx rejects that one batch, which moves to `dead/`. The
+HTTP 401, 403, 407, 408, 421, 429 and every 5xx: those describe the upstream, and the next cycle
+tries again. HTTP 404 and 405 describe one signal path (a collector with no metrics pipeline, or
+a wrong URL): that path's batches stay and wait, and the other paths still leave. A redirect is
+never followed, so the token never reaches another
+host. Another 4xx rejects that one batch, which moves to `dead/`. The
 [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) lets an exporter retry only 429,
-502, 503 and 504. A buffer keeps more, so an expired token or a restart does not empty it.
-A file that cannot be read stays in place and does not hold the batches behind it.
+502, 503 and 504. A buffer keeps more, so an expired token, a restart or a proxy whose backend is
+away does not empty it.
+A file that cannot be read stays in place and does not hold the batches behind it. So does a
+folder or a FIFO that has a batch's name: the cap does not count it or evict it. The log names
+each one once.
 `SPOOL_UPSTREAM` must be an `http://` or `https://` URL, and `SPOOL_TOKEN` printable ASCII. Neither
-may hold a space or a line ending in the wrong place, or the spooler does not start. A value saved
-with a Windows line ending is the common case. The log names each kind of connection failure once.
+may hold a space or a line ending in the wrong place. A value saved with a Windows line ending is
+the common case. With such a value the spooler still starts and still captures. It forwards
+nothing, logs one line that names the setting, and `/status` shows `"forwarding": "off: ..."` with
+the same reason. Correct the value and restart the service: the queue then drains.
+A token that goes over plain `http://` to a host that is not loopback is sent, with one warning
+line in the log. The log names the cause of a connection failure (`ConnectionRefusedError`,
+`gaierror`, `SSLCertVerificationError`) once for each outage. A delivered batch ends the outage.
 A file that is not a spool record moves to `dead/` before any request is made.
 The queue cap evicts dead letters before pending traffic. Retry uses a fixed interval.
 A 2xx reply can include partial rejection. The spooler does not decode that response or prove

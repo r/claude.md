@@ -9,9 +9,13 @@ Reference for the `ui-craft` skill. SwiftUI first; AppKit or UIKit where the pro
 - **Text styles, not point sizes:** `.font(.body)`, `.headline`, `.caption`. Text must survive the
   largest Dynamic Type size and a long German string: no fixed heights around text, no truncation
   of the one thing the screen is for.
-- **Dark mode, increased contrast and reduced motion all work.** Read
-  `@Environment(\.accessibilityReduceMotion)` before any authored animation.
-- **Every icon-only control has an `.accessibilityLabel`.** VoiceOver order follows the screen.
+- **Size comes from the layout** (size classes, `ViewThatFits`): no `UIScreen.main`, no fixed width.
+- **Dark mode, increased contrast, reduced motion, Reduce Transparency, Differentiate Without
+  Color and Bold Text all work.** Read `@Environment(\.accessibilityReduceMotion)` before any
+  authored animation: keep the fade, drop the movement.
+- **A control is a `Button`,** never `onTapGesture` on a view. An icon-only button keeps its title:
+  `Button("Delete", systemImage: "trash")` with `.labelStyle(.iconOnly)`. A custom control gets an
+  `.accessibilityLabel`. VoiceOver order follows the screen.
 - **States:** loading, empty and error exist. `ContentUnavailableView` for empty and error.
 - **Spacing** on the 4-point grid; default stack spacing and system padding before custom numbers.
 
@@ -22,6 +26,9 @@ Reference for the `ui-craft` skill. SwiftUI first; AppKit or UIKit where the pro
   back button.
 - iPad: the layout uses the width (`NavigationSplitView`), it is not a stretched phone.
 - Haptics for a confirmed action only.
+- **iPhone Duo** (HIG, read 2027-01-01): every pose has the same controls and state. Keep clear
+  of the cameras and the fold (`ReservedRegion`). Toolbars move to the side; an item that is not
+  text has a title and a symbol.
 
 ## macOS
 
@@ -33,6 +40,25 @@ Reference for the `ui-craft` skill. SwiftUI first; AppKit or UIKit where the pro
   `.keyboardShortcut`). Settings live in a `Settings` scene (⌘,).
 - Hover and focus states on pointer targets. Content text is selectable. Drag and drop where a
   person would expect it. Right-click offers the actions of the thing under the pointer.
+- **Keys:** Return is the default button (`.keyboardShortcut(.defaultAction)`), Esc cancels
+  (`.cancelAction`), ⌘Z undoes, Tab reaches every control.
+- **Menus:** title-style capitals ("Save As…"), an ellipsis when the command needs more input.
+  Icons rarely: all items of a group have one, or none has.
+- **Touch on Mac** (HIG, read 2027-01-01): touch gestures work. Every hover-only or pointer-only
+  action also works by touch, and hidden controls show on touch. Hit areas grow on touch; control size and density stay.
+
+## The accessibility audit: the native `measure.js`
+
+One UI test per changed screen (iOS 17+, macOS 14+): labels, hit regions and contrast, and on iOS
+clipped text and Dynamic Type. Fix each issue or say why it stands. A clean audit is no proof
+(Apple says so): still look.
+
+```swift
+func testChangedScreenAudit() throws {         // UNVERIFIED 2027-01-01: no Xcode here to run it
+    let app = XCUIApplication(); app.launch()  // then go to the changed screen
+    try app.performAccessibilityAudit()        // an issue fails the test
+}
+```
 
 ## Build, launch, capture
 

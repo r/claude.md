@@ -272,6 +272,9 @@ with tempfile.TemporaryDirectory() as tmp:
     write_session(pair, [dict(split, message=dict(split["message"], usage={"input_tokens": "many", "output_tokens": 3}))], junk=False)
     _, stats = mi.events_of(str(pair), "fallback")
     ok(stats["tokens_in"] == 0 and stats["tokens_out"] == 3, "and so does a Claude one")
+    write_session(pair, [dict(split, message=dict(split["message"], usage={"input_tokens": True, "output_tokens": 1.9}))], junk=False)
+    _, stats = mi.events_of(str(pair), "fallback")
+    ok(stats["tokens_in"] == 0 and stats["tokens_out"] == 0, "true is not 1 token, and 1.9 is not 1: %s" % stats)
     r = run("run")
     ok(r.returncode == 0 and "imported 1" in r.stdout, "the session with the odd count is imported\n" + r.stdout + r.stderr)
 
@@ -280,5 +283,85 @@ with tempfile.TemporaryDirectory() as tmp:
         fcntl.flock(held, fcntl.LOCK_EX)
         r = run("run")
         ok(r.returncode == 3 and "another run holds the lock" in r.stdout, "a second run steps aside")
+
+
+def world(root: pathlib.Path):
+    """A new archive and store with the fake morph: (archive, store, run, keys Morph was given)."""
+    archive, store = root / "archive", root / "store"
+    fake = root / "morph"
+    fake.write_text(FAKE)
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    (store / ".morph").mkdir(parents=True)
+    (store / "kept").mkdir()
+    env = dict(os.environ, MORPH_BIN=str(fake), SESSION_ARCHIVE=str(archive), MORPH_IMPORT_STORE=str(store), MORPH_IMPORT_FLOOR_GB="0")
+
+    def run(*a: str, **extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(TOOL), *a], capture_output=True, text=True, env=dict(env, **extra))
+
+    def given() -> list:
+        return sorted(os.path.basename(json.loads(x.read_text())["environment"]["parameters"]["archive_key"])
+                      for x in (store / "kept").glob("*.run.json"))
+
+    return archive, store, run, given
+
+
+# --- one session that cannot be read must not stop the ones after it --------------------
+with tempfile.TemporaryDirectory() as tmp:
+    archive, store, run, given = world(pathlib.Path(tmp))
+    folder = archive / "h" / "claude" / "p"
+    for name in "ade":
+        write_session(folder / (name + ".jsonl"), LINES[:3], junk=False)
+    write_session(folder / "b.jsonl", LINES[:3], junk=False)
+    with open(folder / "b.jsonl", "a") as fh:
+        fh.write("[" * 100000 + "]" * 100000 + "\n")  # deeper than the JSON parser goes
+    t = time.time() - 10 * 3600
+    os.utime(folder / "b.jsonl", (t, t))
+    write_session(folder / "c.jsonl", [dict(LINES[2], message=dict(LINES[2]["message"], id=["a list"]))], junk=False)
+    for attempt, imported in ((1, 3), (2, 0)):
+        r = run("run")
+        ok(r.returncode == 1 and "imported %d," % imported in r.stdout and "failed 2," in r.stdout,
+           "run %d: the sessions after a bad one are imported, once, and the run says it failed\n%s%s" % (attempt, r.stdout, r.stderr[-300:]))
+        ok("Traceback" not in r.stderr, "a bad session is one line, not a traceback")
+        summary = [line for line in r.stdout.splitlines() if "failed:" in line]
+        ok(len(summary) == 2 and "b.jsonl" in summary[0] and "RecursionError" in summary[0]
+           and "c.jsonl" in summary[1] and "TypeError" in summary[1], "the summary names each bad session and the fault: %s" % summary)
+    ok(given() == ["a.jsonl", "d.jsonl", "e.jsonl"], "each good session went to Morph once: %s" % given())
+    ok("to import: 2 " in run("status").stdout, "the two bad ones still wait; nothing hides them")
+
+# --- sessions that cannot be read do not count as a broken Morph --------------------------
+with tempfile.TemporaryDirectory() as tmp:
+    archive, store, run, given = world(pathlib.Path(tmp))
+    folder = archive / "h" / "claude" / "p"
+    for name in "abcd":  # four that no run can read, ahead of the good ones
+        write_session(folder / (name + ".jsonl"), [dict(LINES[2], message=dict(LINES[2]["message"], id=["a list"]))], junk=False)
+    for name in "yz":
+        write_session(folder / (name + ".jsonl"), LINES[:3], junk=False)
+    r = run("run", FAKE_MORPH_FAIL="1")  # Morph refuses y and z: two failures of its own, not five
+    tried = [json.loads(line) for line in (store / "calls.jsonl").read_text().splitlines()]
+    tried = [a for a in tried if a[:2] == ["session", "import"]]
+    ok("five failures" not in r.stderr and len(tried) == 2 and "failed 6," in r.stdout,
+       "four unreadable sessions and two Morph failures do not stop the run: %d tried\n%s%s" % (len(tried), r.stdout, r.stderr[-400:]))
+
+# --- a manifest row cut short by a crash costs one more import, not two ------------------
+with tempfile.TemporaryDirectory() as tmp:
+    archive, store, run, given = world(pathlib.Path(tmp))
+    for name in "ab":
+        write_session(archive / "h" / "claude" / "p" / (name + ".jsonl"), LINES[:3], junk=False)
+    ok("imported 2," in run("run").stdout, "two sessions")
+    manifest_file = store / ".morph-import" / "imported.jsonl"
+    manifest_file.write_bytes(manifest_file.read_bytes()[:-40])  # b's row: no closing brace, no line ending
+    ok("imported 1," in run("run").stdout, "the session whose row was lost is imported again")
+    r = run("run")
+    ok(r.returncode == 0 and "imported 0," in r.stdout, "and then never again: the new row is a line of its own\n" + r.stdout)
+    ok(given() == ["a.jsonl", "b.jsonl", "b.jsonl"], "Morph was given: %s" % given())
+
+    def whole(line: str) -> bool:
+        try:
+            return isinstance(json.loads(line), dict)
+        except ValueError:
+            return False
+
+    ok([whole(line) for line in manifest_file.read_text().splitlines()] == [True, False, True],
+       "only the cut row does not parse")
 
 print("ok — %d morph-import checks passed" % checks)

@@ -348,9 +348,16 @@ def store_local(path: str, dest: str) -> Tuple[str, int]:
                 written = copy_bytes(source, out, size - offset)
         else:
             part = "{}.part-{}".format(dest, os.getpid())
-            with open(part, "wb") as out:
-                written = copy_bytes(source, out, size)
-            os.replace(part, dest)
+            try:
+                with open(part, "wb") as out:
+                    written = copy_bytes(source, out, size)
+                os.replace(part, dest)
+            except BaseException:  # Ctrl-C too: half a copy is no record, and the source is still there
+                try:
+                    os.unlink(part)
+                except OSError:
+                    pass
+                raise
     os.utime(dest, (mtime, mtime))
     return action, written
 
@@ -370,6 +377,29 @@ def live_files(base: str) -> Iterator[Tuple[str, int]]:
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
             yield os.path.relpath(path, base).replace(os.sep, "/"), os.path.getsize(path)
+
+
+def clear_stale_parts(base: str) -> int:
+    """Remove each `NAME.part-PID` that a killed run left in one host's tree. A file whose
+    process is alive stays: where the share gives no lock, another run may be writing it now.
+    A part is never the only copy of anything: its source was whole when the copy began."""
+    cleared = 0
+    for folder, _dirs, files in os.walk(base):
+        for name in files:
+            pid = name.rpartition(".part-")[2] if ".part-" in name else ""
+            if not (pid.isascii() and pid.isdigit()):
+                continue
+            try:
+                os.kill(int(pid), 0)  # signal 0 sends nothing: it asks if the process is there
+            except ProcessLookupError:
+                try:
+                    os.unlink(os.path.join(folder, name))
+                    cleared += 1
+                except OSError:
+                    pass
+            except (OSError, OverflowError):
+                pass  # alive and not ours to signal, or not a process number
+    return cleared
 
 
 def tree_bytes(base: str) -> int:
@@ -474,16 +504,20 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     archive = archive_dir(args.archive)
     require_archive(archive)
     host_base = os.path.join(archive, host_name(args.host))
-    budget = Budget(archive, host_base)
-    reason = budget.refuse()
-    if reason:
-        raise Refused(reason)
     counts: Dict[str, int] = {"new": 0, "same": 0, "grew": 0, "superseded": 0, "failed": 0}
     written = 0
     with Locked(host_base) as lock:
         if not lock.held:
             say("another run holds this host's tree; nothing to do")
             return 0
+        # Before the room is measured: what a killed run left must not be what refuses this one.
+        stale = clear_stale_parts(host_base)
+        if stale:
+            say("cleared {} partial file(s) that a stopped run left".format(stale))
+        budget = Budget(archive, host_base)
+        reason = budget.refuse()
+        if reason:
+            raise Refused(reason)
         for rel, path in everything(codex=args.codex):
             try:
                 dest = destination(host_base, rel)

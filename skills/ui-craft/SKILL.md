@@ -7,8 +7,7 @@ description: Load before building, changing or reviewing a screen, page, compone
 
 Anthropic's `frontend-design` skill sets direction (subject, palette, type, one bold choice). This
 skill is the floor under it and the check after it. Where the two differ, the brief wins, then this
-floor. `frontend-design` says to confirm the subject with the client: in a walk-away run, pick it
-yourself and log the pick.
+floor.
 
 ## First
 
@@ -19,27 +18,43 @@ yourself and log the pick.
    fresh-eyes verdict (the last section). Code that compiles is not evidence of a screen.
 3. Use the project's own tokens, components and patterns before any new one. A `DESIGN.md` or a
    design canvas in the repo outranks this file.
+4. **Direction first.** Where nothing sets the look, write it before the code: subject, palette,
+   type, density. In a walk-away run, pick it and log it. A ban alone moves the model to the next
+   fixed look.
 
 ## The floor (web)
 
-- **Contrast:** 4.5:1 for text, 3:1 for large text and for the edges of controls.
+- **Contrast:** 4.5:1 for text, 3:1 for large text and control edges, in each theme the project has.
 - **Type:** body 16 px or more; line length 45 to 75 characters; line height 1.4 to 1.6 for body,
   1.1 to 1.3 for headings; `text-wrap: balance` on headings; tabular numerals in tables and data.
 - **Space:** one scale (4, 8, 12, 16, 24, 32, 48, 64). More space above a heading than below it.
   Related things sit closer than unrelated things. Align to a grid: no stray pixel offsets.
 - **Targets:** 44 px on touch; 24 px at least for a pointer. Never two targets closer than 8 px.
-- **Width:** no horizontal scroll at 390 px. Tables scroll inside their own box or reflow.
-- **Keyboard:** every control reachable, focus visible, order follows the page. `Esc` closes what opened.
+- **Width:** no horizontal scroll at 390 or 320 px; the page reflows at 200% zoom. Tables scroll
+  inside their own box or reflow.
+- **Phone browser:** inputs 16 px or more, or iOS zooms on focus. Never block zoom or paste.
+  `dvh`, not `100vh`. `env(safe-area-inset-*)` on anything fixed to an edge.
+- **Controls:** a link is an `<a href>`, an action is a `<button>`, never a clickable `div`.
+  Filters, tabs and pages live in the URL. The keyboard reaches every control, focus is visible,
+  order follows the page, `Esc` closes what opened.
+- **Forms:** a visible label on every field (a placeholder is not one); `type` and `autocomplete`
+  for email, password, phone and a one-time code; the error beside its field, focus on the first;
+  submit enabled until sent; a warning before unsaved changes are lost.
 - **Motion:** 100 to 150 ms for feedback, 150 to 300 ms for a change of state, exit faster than
-  entrance, and a `prefers-reduced-motion` path. One authored moment per screen at most.
-- **Dark and light** both work when the project has both.
+  entrance; one authored moment per screen at most, none on an action repeated all day. Animate
+  `transform` and `opacity`: never `transition: all`, never a layout property. Hover styles under
+  `(hover: hover) and (pointer: fine)`. `prefers-reduced-motion` keeps fades, drops movement.
+- **No layout shift:** an image has `width` and `height` or an `aspect-ratio`; loading, hover and
+  a changed label move nothing around them.
 
 ## States: every screen has all of them
 
-Default, hover, focus, active, disabled, loading, empty, error, and long or missing content (a
-300-character name, zero rows, 10,000 rows). An empty state names the next action. An error names
-what went wrong and the fix; it does not apologize. A slow action shows progress within 400 ms.
-A destructive action can be undone or asks once, in the words of the action.
+Default, hover, focus, active, disabled, loading, empty, error, and hostile data: a 300-character
+name, an unbroken string, emoji and accents, zero rows, one row, 10,000 rows, a missing value, a
+broken image. `NaN`, `undefined`, `null` never reach the screen. Never truncate a number or a date;
+any other cut-off value can be read in full (`title`, detail view). An empty state names the next
+action. An error names what went wrong and the fix; it does not apologize. A slow action shows
+progress within 400 ms. A destructive action can be undone or asks once, in the words of the action.
 
 ## Refuse, unless the brief asks for it (list dated 2026-12)
 
@@ -53,28 +68,29 @@ everything. In Operate mode also: a hero, a tagline, a testimonial.
 ## Words on the screen
 
 A control names what it does ("Save changes", not "Submit"). One name for one action through the
-whole flow. Sentence case. No invented numbers, quotes or claims: real content, or content plainly
-marked as sample.
+whole flow. Sentence case on the web; Apple menus and buttons follow the HIG (`native.md`). No
+invented numbers, quotes or claims: real content, or content plainly marked as sample.
 
 ## Native Mac and iOS
 
-Read `native.md` in this folder before any SwiftUI or AppKit view. It has the platform floor and the
-build, launch and capture commands.
+Read `native.md` in this folder before any SwiftUI or AppKit view: the platform floor, the audit
+test, the build and capture commands. The web numbers above (16 px, 24 px) stop at the browser.
 
 ## The check, before "done"
 
 1. **Capture.** Web: 1440×900 and 390×844, the changed screen in its main states. Native: see
    `native.md`. A blank, loading or wrong capture is not evidence: capture again.
 2. **Measure (web).** Run `measure.js` from this folder in the page through the browser tool, at
-   both widths. It returns JSON: overflow, contrast, small text, long lines, heading order, small
-   targets, missing names. Fix each item or say why it stands. Read the console: no errors.
-3. **Review.** Start the `ui-reviewer` agent with the brief, the mode, the capture paths and the
+   both widths. Fix each item in its JSON or say why it stands. `clean` covers its lists only;
+   `contrastSkipped` counts text with no ratio taken: read that text in the capture. No console
+   errors.
+3. **Drive what no script sees:** Tab through it, submit the form empty, set a filter and reload.
+4. **Review.** Start the `ui-reviewer` agent with the brief, the mode, the capture paths and the
    measure output. It answers `ship`, `fix` or `recapture`, with at most eight ordered fixes.
-4. **Fix in one batch, capture again, review once more.** Two rounds at most. Then record the
-   verdict and what stands, and go on. Do not loop on taste.
-
-Record in the commit body: the capture paths, the measure summary, the verdict.
+5. **Fix in one batch, capture again, review once more.** Two rounds at most; do not loop on taste.
+   Record in the commit body: the capture paths, the measure summary, the verdict, what stands.
 
 Sources of the ideas, rewritten here: Anthropic `frontend-design` (the defaults to refuse, words on
 the screen), Impeccable (the craft floor, surface modes, the fresh reviewer with a verdict word), UI
 UX Pro Max (the review agent's shape), Taste Skill (test a skill against a strong plain prompt).
+Added 2027-01: the README lists them ("The second sweep").

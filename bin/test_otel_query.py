@@ -168,6 +168,51 @@ def test_end_to_end_against_fake_grafana() -> None:
         srv.shutdown()
 
 
+def test_a_redirect_never_carries_the_token() -> None:
+    """The read token goes to the configured host only. A 3xx answer is an error, never a second request."""
+    reached: List[Dict[str, Any]] = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            reached.append({"path": self.path, "auth": self.headers.get("Authorization")})
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    other = HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirects(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", "http://localhost:{}/taken".format(other.server_port))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    first = HTTPServer(("127.0.0.1", 0), Redirects)
+    for srv in (other, first):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = "http://127.0.0.1:{}/api/x?q=1".format(first.server_port)
+        error = ""
+        try:
+            oq.fetch(url, {"OTEL_QUERY_TOKEN": "viewer-token"}, timeout=5)
+        except oq.QueryError as e:
+            error = str(e)
+        check("a redirect is an error", "302" in error, repr(error))
+        check("the redirect target gets no request", reached == [], str(reached))
+        check("the error does not print the token", "viewer-token" not in error, error)
+    finally:
+        first.shutdown()
+        other.shutdown()
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

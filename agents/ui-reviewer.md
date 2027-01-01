@@ -39,7 +39,8 @@ cannot tell from the capture, that is finding number one.
 4. **Mode fit.** Operate: dense enough for the work, known patterns, no hero or marketing voice.
    Persuade: one clear point and one action. Read: comfortable measure, quiet chrome.
 5. **Default looks** from the skill's refuse list, where the brief did not ask for them.
-6. **Measure output:** every item the builder left open needs a reason you accept.
+6. **Measure output:** every item the builder left open needs a reason you accept. `clean` covers
+   the lists only: where `contrastSkipped` is above zero, judge that text's contrast in the capture.
 
 Taste beyond the brief is not a finding. "I would have chosen another colour" is not a finding.
 

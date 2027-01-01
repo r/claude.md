@@ -266,6 +266,51 @@ with tempfile.TemporaryDirectory() as tmp:
         ok(out.returncode == 0 and b"another run" in out.stderr and tree(arch) == snapshot, out.stderr)
     ok(run(["sweep", "--host", "bad/name"], env).returncode == 2, "a host name is a plain name")
 
+    # A copy that stops halfway (Ctrl-C, a full disk) leaves no partial file behind.
+    place = arch / "box" / "main" / "-proj"
+    (proj / "sessE.jsonl").write_bytes(b"eeee")
+
+    def stopped(source: object, dest: "io.BufferedWriter", length: int) -> int:
+        dest.write(b"ee")
+        raise KeyboardInterrupt()
+
+    whole_copy, sa.copy_bytes = sa.copy_bytes, stopped
+    try:
+        sa.store_local(str(proj / "sessE.jsonl"), str(place / "sessE.jsonl"))
+        ok(False, "the stop did not reach the caller")
+    except KeyboardInterrupt:
+        ok(True, "the stop reaches the caller")
+    finally:
+        sa.copy_bytes = whole_copy
+    ok(sorted(x.name for x in place.iterdir() if "sessE" in x.name) == [],
+       "a copy that stops leaves nothing: {}".format(sorted(x.name for x in place.iterdir())))
+
+    # A run that was killed outright leaves one. The next sweep clears it, and only when no live
+    # process has that number: a partial file of a run that is still going is not touched.
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    stale = place / "sessE.jsonl.part-{}".format(gone.pid)
+    busy = place / "sessF.jsonl.part-{}".format(os.getpid())
+    odd = place / "sessG.jsonl.part-\u00b2"
+    for part in (stale, busy, odd):
+        part.write_bytes(b"ee")
+    out = run(["sweep"], env)
+    ok(out.returncode == 0 and not stale.exists() and b"1 partial file" in out.stderr,
+       "a sweep clears the partial file of a dead run, and says so: {!r}".format(out.stderr[-300:]))
+    ok(busy.exists() and odd.exists(), "one whose process is alive, or whose name holds no process number, stays")
+    ok((place / "sessE.jsonl").read_bytes() == b"eeee", "and the session itself is whole")
+    busy.unlink()
+    odd.unlink()
+
+    # Such a file can be what puts the tree over its cap. The sweep clears it before it asks
+    # about room: else that sweep is refused, and so is each one after it.
+    held = sa.tree_bytes(str(arch / "box"))
+    stale.write_bytes(b"e" * 4096)
+    out = run(["sweep"], dict(env, SESSION_ARCHIVE_HOST_MAX_GB=repr((held + 2048) / 1024 ** 3)))
+    ok(out.returncode == 0 and not stale.exists(),
+       "a partial file of a dead run does not hold the cap against the next sweep: {} {!r}".format(
+           out.returncode, out.stderr[-300:]))
+
 
 # --- a share with no locks must not mean "never archive, in silence" -----------------
 

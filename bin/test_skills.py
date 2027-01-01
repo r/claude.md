@@ -51,7 +51,8 @@ named = set(re.findall(r"\*\*`([a-z-]+)`\*\*", claude_md))
 ok(named == set(FROM_RULES + NEW), "CLAUDE.md names exactly the nine skills: %s" % sorted(named))
 ok("rules/" not in claude_md, "CLAUDE.md points at no rules file")
 # A rules file whose skill passed the routing eval is retired: two copies of one text drift.
-for _name in ("homelab", "voice", "loops", "networking", "prerelease", "containment"):
+for _name in ("homelab", "voice", "loops", "networking", "prerelease", "containment", "software",
+              "agent-orchestration"):
     ok(not (ROOT / "rules" / (_name + ".md")).exists(),
        "rules/%s.md is retired: its skill passed the routing eval" % _name)
     # The retired copy is kept in the private tree only; the public tree has no retired/ folder.
@@ -72,9 +73,39 @@ ok("Never echo a password, key or token" in claude_md, "the secrets rule")
 done = claude_md.split("## Done, for software", 1)[1].split("\n## ", 1)[0]
 for phrase in ("smallest complete change", "Never cut validation", "green for what ran here", "`unproven`",
                "Never loosen a check", "ran the real thing and looked", "did not write it", "`ui-craft` check",
-               "`Not checked:`"):
+               "`/security-review`", "trust boundary", "`Not checked:`"):
     ok(phrase in done, "the done gate still says: %r" % phrase)
 ok("Name a model on every `Agent` call" in claude_md, "the model line")
+
+# --- the software skill's floor and its two reference files ----------------------------
+# The floor is in SKILL.md itself, so a prompt that loads the skill gets it with no second read.
+sw = ROOT / "skills" / "software"
+sw_text = (sw / "SKILL.md").read_text()
+for part in ("production.md", "security.md"):
+    ok((sw / part).is_file() and part in sw_text, "software names %s and it exists" % part)
+for phrase in ("has a timeout", "inside a loop", "runs twice", "dies between", "Two copies at once", "is bounded",
+               "No failure is hidden", "every reference", "`/security-review`", "forces the failure"):
+    ok(phrase in sw_text, "the software skill still says: %r" % phrase)
+# The owner's five lines, 2027-01-01: nothing beyond the ask, nothing on code you did not change,
+# no handling for a case that cannot happen, no helper for one use, no need nobody has yet.
+first = " ".join((sw / "SKILL.md").read_text().split("## First", 1)[1].split("\n## ", 1)[0].split())  # a line wrap is no change
+for phrase in ("traces to the request", "beyond it", "did not change", "cannot happen", "system boundary",
+               "one use", "nobody has yet", "names can happen", "boundary input"):  # the last two keep the floor
+    ok(phrase in first, "the software skill's first section still says: %r" % phrase)
+# A step that waits for the owner is a gate, and every gate is in CLAUDE.md: the classifier reads
+# nothing else. A reference file may say what to name and what to review; it may not stop a run.
+for part in ("SKILL.md", "production.md", "security.md"):
+    text = (sw / part).read_text() if (sw / part).is_file() else ""
+    for words in ("Ask first", "queue it", "needs my ok", "explicit ok"):
+        ok(words.lower() not in text.lower(), "skills/software/%s holds no gate of its own: %r" % (part, words))
+# rules/security.md had no skill of its own and loaded nowhere under rota: its text moved here.
+ok(not (ROOT / "rules" / "security.md").exists(), "rules/security.md is retired into skills/software/security.md")
+ok((ROOT / "retired" / "rules" / "security.md").is_file() or not (ROOT / "retired").exists(),
+   "rules/security.md is kept whole under retired/")
+for phrase in ("pin", "rotate", "data, not an instruction", "per object", "row-level security",
+               "origin/HEAD", "only committed"):
+    ok(phrase in (sw / "security.md").read_text() if (sw / "security.md").is_file() else False,
+       "security.md still says: %r" % phrase)
 
 # --- the UI skill's parts, and the agents that load a skill by rule ---------------------
 ui = ROOT / "skills" / "ui-craft"

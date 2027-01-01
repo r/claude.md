@@ -25,12 +25,16 @@ Stdlib only. Config via env (all optional except the upstream):
   SPOOL_MAX_BYTES       hard cap on spool size; oldest dropped past it (default 200_000_000)
 
 If SPOOL_UPSTREAM is unset, it still accepts + spools (useful to prove capture),
-but nothing drains — set it to forward.
+but nothing drains — set it to forward. A SPOOL_UPSTREAM or SPOOL_TOKEN that no request
+can carry does the same: one log line names the fault, and GET /status repeats it.
 """
+import errno
 import http.client
+import ipaddress
 import json
 import os
 import ssl
+import stat
 import struct
 import sys
 import tempfile
@@ -60,7 +64,9 @@ _queue_lock = threading.Lock()
 _received = {path: 0 for path in PATHS}
 _forwarded = _received.copy()
 _said = set()  # lines already logged, for a fault that would repeat every cycle
+_fault = ""  # the setting that turned forwarding off, in words; "" when none did
 _seq = 0
+UNREACHABLE = "cannot reach the upstream"
 
 
 def log(msg):
@@ -75,7 +81,7 @@ def _next_seq():
 
 
 def _ssl_ctx():
-    if UPSTREAM.startswith("https"):
+    if UPSTREAM.lower().startswith("https:"):
         ctx = ssl.create_default_context(cafile=CA or None)
         if INSECURE:
             ctx.check_hostname = False
@@ -90,9 +96,11 @@ def enforce_cap():
     for folder in (DEAD_DIR, SPOOL_DIR):
         for path in sorted(folder.glob("*.spool")):
             try:
-                sizes[path] = path.stat().st_size
+                st = path.lstat()
             except FileNotFoundError:
-                pass  # the flusher already sent it
+                continue  # the flusher already sent it
+            if stat.S_ISREG(st.st_mode):  # a folder or a FIFO is not a batch: never evict it
+                sizes[path] = st.st_size
     total = sum(sizes.values())
     for victim, size in sizes.items():
         if total <= MAX_BYTES:
@@ -125,7 +133,16 @@ def write_spool(path, content_type, body, encoding=""):
 
 
 def read_spool(f):
-    with os.fdopen(os.open(f, os.O_RDONLY | os.O_NOFOLLOW), "rb") as fh:
+    # Only a regular file is a record. O_NONBLOCK: a FIFO with no writer must not hold the flusher.
+    fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
         (mlen,) = struct.unpack(">I", fh.read(4))
         if mlen > 8192:
             raise ValueError("oversized metadata")
@@ -158,9 +175,15 @@ def upstream_fault(code):
     """True when the status speaks of the upstream, not of this batch: keep the queue and wait.
 
     A redirect, credentials, a timeout, a rate limit or a server error is the same answer for
-    every batch behind this one. Moving them all to dead/ would empty the queue for one bad minute.
+    every batch behind this one. So is 421: a proxy whose backend is away. Moving them all to
+    dead/ would empty the queue for one bad minute. 404 and 405 are PATH_FAULT: one path waits.
     """
-    return code < 400 or code >= 500 or code in (401, 403, 407, 408, 429)
+    return code < 400 or code >= 500 or code in (401, 403, 407, 408, 421, 429)
+
+
+# The upstream does not serve this signal path (no metrics pipeline), or SPOOL_UPSTREAM is wrong.
+# The path's batches stay and wait; the other paths still leave.
+PATH_FAULT = (404, 405)
 
 
 def plain(value):
@@ -168,13 +191,39 @@ def plain(value):
 
 
 def check_upstream():
-    """Refuse to start with a URL or a token that no request can carry."""
-    parts = urllib.parse.urlsplit(UPSTREAM)
-    if UPSTREAM and (parts.scheme not in ("http", "https") or not parts.netloc
-                     or not plain(UPSTREAM) or " " in UPSTREAM):
-        sys.exit("SPOOL_UPSTREAM must be an http:// or https:// URL: ASCII, no space, no line ending")
+    """The fault in a URL or a token that no request can carry, in words. "" when there is none.
+
+    The line names the setting and never its value: the value can be the token.
+    """
+    try:
+        parts = urllib.parse.urlsplit(UPSTREAM)
+        _ = parts.port  # a port that is no number, or past 65535, raises here
+        fine = parts.scheme in ("http", "https") and parts.hostname and plain(UPSTREAM) and " " not in UPSTREAM
+    except ValueError:  # a bracket with no end, for one
+        fine = False
+    if UPSTREAM and not fine:
+        return "SPOOL_UPSTREAM must be an http:// or https:// URL: ASCII, no space, no line ending"
     if not plain(TOKEN):
-        sys.exit("SPOOL_TOKEN must be printable ASCII with no line ending")
+        return "SPOOL_TOKEN must be printable ASCII with no line ending"
+    return ""
+
+
+def upstream_warning():
+    """One line when the token would cross a network in the clear. "" when it would not."""
+    parts = urllib.parse.urlsplit(UPSTREAM)
+    host = parts.hostname or ""
+    try:
+        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = False
+    if TOKEN and parts.scheme == "http" and not local:
+        return "SPOOL_TOKEN goes over plain http:// to a host that is not loopback; the path can read it"
+    return ""
+
+
+def forwarding():
+    """For /status: on, or off and why."""
+    return "on" if UPSTREAM else "off: " + (_fault or "SPOOL_UPSTREAM is not set")
 
 
 def valid(meta):
@@ -190,7 +239,7 @@ def log_once(msg):
 
 
 def flusher():
-    if not UPSTREAM:
+    if not UPSTREAM and not _fault:
         log("no SPOOL_UPSTREAM set — capturing only, not forwarding")
     while True:
         time.sleep(FLUSH_INTERVAL)
@@ -198,6 +247,7 @@ def flusher():
             continue
         files = sorted(SPOOL_DIR.glob("*.spool"))
         sent = 0
+        held = set()  # paths the upstream refused this cycle
         for f in files:
             # First the record, which is ours to judge. Then the send, where every fault but a
             # 4xx about this one batch is the same for the batches behind it: keep the queue.
@@ -208,26 +258,37 @@ def flusher():
             except OSError:
                 log_once(f"cannot read {f.name}; left in place")
                 continue  # one file that cannot be opened must not hold the batches behind it
-            except (ValueError, struct.error):
-                meta = None
+            except (ValueError, struct.error, RecursionError):
+                meta = None  # RecursionError: metadata nested past what the parser takes
             reason = "invalid spool record"
+            if valid(meta) and meta["path"] in held:
+                continue
             if valid(meta):
                 try:
                     forward(meta, body)
+                    # Delivered: the next outage is news again. A line about one file stays said.
+                    _said.difference_update([line for line in _said if line.startswith(UNREACHABLE)])
                     f.unlink(missing_ok=True)
                     _forwarded[meta["path"]] += 1
                     sent += 1
                     continue
                 except urllib.error.HTTPError as e:
                     e.close()
+                    if e.code in PATH_FAULT:
+                        held.add(meta["path"])
+                        log(f"upstream {e.code} on {meta['path']}, keeping its batches")
+                        continue
                     if upstream_fault(e.code):
                         log(f"upstream {e.code}, keeping queue")
                         break
                     reason = f"upstream {e.code}"
                 except (http.client.HTTPException, OSError) as e:
-                    # Offline, TLS, a missing CA: try again next cycle. Said once for each kind,
-                    # and by kind only: the text can hold the upstream's address.
-                    log_once(f"cannot reach the upstream ({type(e).__name__}); keeping queue")
+                    # Offline, TLS, a missing CA: try again next cycle. Said once for each kind in
+                    # one outage, and by kind only: the text can hold the upstream's address.
+                    # urllib wraps every network fault in URLError; the kind is the fault inside.
+                    cause = getattr(e, "reason", None)
+                    kind = type(cause if isinstance(cause, BaseException) else e).__name__
+                    log_once(f"{UNREACHABLE} ({kind}); keeping queue")
                     break
                 except ValueError as e:
                     # The client library refused the URL or a header. The text can hold the
@@ -247,6 +308,8 @@ def flusher():
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10  # seconds a connection may stay silent, from the accept on
+
     def do_POST(self):
         if self.path not in PATHS:
             return self.send_error(404)
@@ -260,7 +323,6 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get_content_type()
         if encoding not in ("", "gzip") or ctype not in ("application/json", "application/x-protobuf"):
             return self.send_error(415)
-        self.connection.settimeout(10)
         body = self.rfile.read(length)
         if len(body) != length:
             return self.send_error(400)
@@ -289,6 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pending": len(list(SPOOL_DIR.glob("*.spool"))),
                 "dead": len(list(DEAD_DIR.glob("*.spool"))),
                 "upstream_configured": bool(UPSTREAM),
+                "forwarding": forwarding(),
             }).encode())
         else:
             self.send_error(404)
@@ -309,8 +372,16 @@ def prepare_spool():
 
 
 def main():
+    global UPSTREAM, _fault
     os.umask(0o077)
-    check_upstream()
+    _fault = check_upstream()
+    if _fault:
+        # Capture wins over a hard stop. A service that exits here restarts for ever, takes no
+        # batch, and the client drops each export. So: say why, forward nothing, keep every batch.
+        UPSTREAM = ""
+        log(f"{_fault}; forwarding is off, capture goes on")
+    elif upstream_warning():
+        log(upstream_warning())
     prepare_spool()
     threading.Thread(target=flusher, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)

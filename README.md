@@ -1,12 +1,14 @@
 # `~/.claude` — a versioned, opinionated Claude Code setup
 
-The goal is to leave an agent working safely, without waiting on routine decisions. Keep approval
-gates visible, load procedures as needed, and measure tokens per completed task alongside quality.
-This tree serves software, infrastructure and knowledge work.
+This is my global [Claude Code](https://code.claude.com) configuration, kept in git: instructions,
+skills, hooks and scripts, for software, a homelab and knowledge work. It is built so I can walk
+away. The agent keeps working without waiting on me for a routine yes, and it stops at the steps
+that are hard to undo.
 
-- [Agent instructions, research and quality checks](docs/AGENT-DESIGN.md)
-- [Local capture for Claude and Codex, native OTLP and Morph](docs/OTEL.md)
-- [Resumable plans with bounded retries](docs/RUNS.md)
+If you run Claude Code unattended and want those stops to hold with nobody there, this mirror is
+for you. Start with [INSTALL.md](INSTALL.md): `./install.sh` copies this tree into `~/.claude` and
+backs up what it replaces. Then [docs/ADOPTING.md](docs/ADOPTING.md) says what to change to make
+it yours.
 
 ## Layout
 
@@ -33,7 +35,7 @@ bin/                  Plain scripts. They run without Claude Code.
   context-map         Lists instruction sources and direct dependency edges.
   run-graph           Reports ready work from a plan and an evidence journal.
   token-report        Counts Claude and Codex usage per response and week.
-  agent-capture       Launches with local OTLP and snapshots private sessions.
+  agent-capture       Runs Claude or Codex with local OTLP, then archives its sessions.
   claude-bootstrap    Sets up a new machine (bootstrap.profile.example).
   repo-origin         Says whose mainline a repo's is.
   waived              Reads the guardrail's audit trail.
@@ -48,14 +50,20 @@ bin/                  Plain scripts. They run without Claude Code.
   otel-query          Reads the telemetry back.
   vault-write         Enqueues one knowledge note.
   vault-spooler.py    Drains that queue (+ service, plist, env example).
-docs/                 OTEL.md, OTEL-QUERY.md, mainline-gate.md.
+docs/                 AGENT-DESIGN.md, RUNS.md, OTEL.md, OTEL-QUERY.md, mainline-gate.md,
+                      AGENTS.global.md, codex-otel.toml.example.
 .gitignore            A whitelist.
 ```
+
+Three longer notes: [how the instructions are split, and why](docs/AGENT-DESIGN.md),
+[capturing sessions and telemetry](docs/OTEL.md) and
+[plans that survive an interruption](docs/RUNS.md).
 
 Also here, for a new machine: `install.sh` (read `INSTALL.md` first, then `docs/ADOPTING.md` for
 what to change), `settings.json` (built from my shared base, with the parts that name my own
 machines taken out), `otel.env.example` and `LICENSE`. Three skills are templates to fill in:
-`homelab`, `networking` and `voice`. Nothing here needs any tool beyond Claude Code.
+`homelab`, `networking` and `voice`. Beyond Claude Code it needs `python3`: without it the guardrail
+cannot start, and Bash, Write and Edit stop. The rest is optional (`INSTALL.md`, Prerequisites).
 
 ## Commands
 
@@ -68,8 +76,8 @@ A slash command is a file in `commands/`; the filename is the command.
 | `/safe-change <what>` | Walks an infra change through the staged, reversible protocol. |
 | `/doc-sweep [area]` | Checks the docs for accuracy and coherence with the `doc-steward` agent. |
 
-Four, because four are typed: over five months `/resume` and `/save` ran 41 times, `/safe-change` 7
-and `/doc-sweep` 4.
+Four. Three are there because I type them: over five months `/resume` ran 41 times, `/safe-change` 7
+and `/doc-sweep` 4. `/save` is new and has no count yet.
 
 ## The mechanisms
 
@@ -101,45 +109,57 @@ judge and records every push it lets through (`docs/mainline-gate.md` has the ta
 
 **The away rule** (`hooks/away.py`). When I have sent no prompt for `CLAUDE_AWAY_MINUTES` (default
 20), a permission request in a terminal session is refused at once, and the model is told to queue
-the step and go on. It can only refuse. On the servers 197 approvals waited over ten minutes: 418
-hours in three months. `CLAUDE_AWAY=off` turns it off; `waived --away` lists what it refused.
+the step and go on. It can only refuse. On the servers 197 approvals waited over ten minutes in
+three months. All prompted calls there took 418 hours, the command's own run time included.
+`CLAUDE_AWAY=off` turns it off; `waived --away` lists what it refused.
 
 **Auto mode and the approval queue.** `permissions.defaultMode` is `auto`. Reversible work runs.
-Gated work goes into `NEEDS-APPROVAL.md` with the exact command, and the run goes on. Over 29 days I
-accepted 97.6% of about 495 prompts: a gate cleared that often carries no information. So
-`permissions.allow` covers read-only and routine local commands, never a verb that runs arbitrary
-code. `hooks/denial_log.py` logs each classifier refusal to
-`~/.claude/denials.jsonl`.
+Gated work goes into `NEEDS-APPROVAL.md` with the exact command, and the run goes on. From October
+to December 2026 I approved 281 prompts on the laptop and refused about 7, 97.6%: a gate cleared
+that often carries no information. So `permissions.allow` covers read-only and routine local
+commands. No bare shell or interpreter is on it; `pytest` is, and it runs whatever the repo's tests
+say. `hooks/denial_log.py` logs each classifier refusal to `~/.claude/denials.jsonl`.
 
-**Skill discovery.** Descriptions consume context even before a skill loads. Keep global gates
-in `CLAUDE.md`. `bin/test_skills.py` checks the gate language, skill names and reviewer preloads.
-`bin/context-map` lists unscoped rules and flags possible duplication.
+**Skills, not always-loaded rules.** A skill costs its description until it loads, so a description
+says only when to load it. Every gate stays in `CLAUDE.md`: a skill loads only when the model picks
+it, and a gate has to hold when it does not. `bin/test_skills.py` fails if a gate phrase leaves
+`CLAUDE.md`, if `CLAUDE.md` stops naming exactly the nine skills, or if an agent preloads a skill
+that is not there. `bin/context-map` lists every instruction file with its size and what points at
+it.
 
 **Is it working? (`bin/trace-counts`)** prints one row a week from the transcripts on the machine:
 typed prompts, tool calls between one prompt and the next (how long a run goes before I am
 needed), asks, prompts I had to approve, refusals, corrections, reverts, reviews and their
 findings. Counts only, free, and a trend, never a score. Under the table it prints the free space
-of each disk named in `trace-counts.disks` (a path, then a label), and LOW under 25% free: the
-watch on a store that has to stay inside a quota.
+of each disk named in `~/.claude/trace-counts.disks` (one per line: a path, then a label) or given
+with `--disk`, and LOW under 25% free. With no file and no `--disk` it prints none.
 
 **The session-start hook** (`hooks/session_start.sh`) injects the host, directory, git branch and
 running containers. It names the skill for where the session runs, and warns when the last session
-in this directory ended without a clean Stop. Prompt and command text stay in the checkpoint.
+in this directory ended without a clean Stop. The warning carries the time and two flags (a
+recorded blocker, a dirty tree). That session's prompts and commands are never replayed into the new
+one: `/resume` reads them from its checkpoint.
 
 **Checkpoint** (`hooks/checkpoint.py`) writes `state.json` and `timeline.jsonl` under
 `checkpoints/<session-id>/` on every prompt, after every mutating tool call and at Stop, so a killed
 session costs one turn. `/resume` reads them first. They prune at 14 days.
 
-**Session capture.** `bin/agent-capture claude` and `bin/agent-capture codex` run one client
-with a private OTLP receiver and archive sessions on exit. `bin/session-archive` also supports
-separate server sweeps and explicit uploads. Existing jobs add Codex only with `--codex`.
-The raw archive can contain secrets. Keep it private and verify the copies.
-`bin/morph-import` builds an optional index after six quiet hours. The older hooks truncate
-each message at 2,000 characters.
+**Session capture** (`bin/agent-capture`). `agent-capture claude` or `agent-capture codex` starts
+that client with its telemetry pointed at a receiver on loopback, and on exit copies the session
+files, whole, into `~/.local/share/agent-capture/`. It forwards nothing. Underneath,
+`bin/session-archive` does the copying and never removes or overwrites a file there: `sweep` copies,
+`verify` compares each file with its copy, `push` sends them to a server over ssh. It takes Codex
+sessions only when told to, with `--codex`. The archive holds every secret a session saw: it is
+owner-only (mode 0700) and sits outside this tree. `bin/morph-import` indexes it into a Morph store,
+where one exists, once a session has been quiet for six hours. The Morph hooks
+(`hooks/morph-global-*.sh`) are the older path: they cut each message at 2,000 characters.
 
-**Telemetry.** `bin/otel-spooler.py` queues all three signals locally. The default 200 MB cap
-includes dead letters. A configured upstream forwards the batches. `bin/otel-query` reads a
-Grafana backend. See [setup and privacy](docs/OTEL.md) and [queries](docs/OTEL-QUERY.md).
+**Telemetry** (`bin/otel-spooler.py`, `bin/otel-query`) is opt-in. The spooler takes a client's OTLP
+exports (logs, metrics, traces) on localhost and writes them to disk. With `SPOOL_UPSTREAM` set it
+forwards them, and retries while the backend is unreachable; without it, it only captures. The
+buffer is capped at 200 MB, dead letters included: past that it drops dead letters first, then the
+oldest batch. `bin/otel-query` reads the data back through Grafana, read-only. See
+[setup and privacy](docs/OTEL.md) and [queries](docs/OTEL-QUERY.md).
 
 **The vault curator and spooler.** When a session did real work and recorded nothing,
 `hooks/vault_curator.py` starts a detached agent at Stop. That agent may only read a digest of the
@@ -152,7 +172,8 @@ evicts: past 50 MB it refuses new notes.
 **`repo-origin` and the mainline gate.** The push rule protects another person's mainline.
 `bin/repo-origin` says whose a repo is: `claude` (Claude made the root commit), `solo` (every commit
 is mine or Claude's) or `human`. A fast-forward push to main passes in the first two (in `solo`,
-only in a session I sit in): when it asked, I approved 49 of 49. A force-push always asks.
+only in a session I sit in): when it asked on the laptop, I approved 49 of 49. A force-push always
+asks.
 `repo-origin --set human` brings the ask back. Detail: `docs/mainline-gate.md`.
 
 **Turning a hook off.** `CLAUDE_HOOKS_OFF=checkpoint,morph claude` silences the named hooks for one
@@ -172,7 +193,7 @@ file on every machine and one tracked file drifts. If you run more than one mach
 same way.
 
 An `autoMode` list replaces the built-in one unless its first entry is `"$defaults"`: without it, a
-two-line `allow` discarded seventeen built-in exceptions. `claude auto-mode config` shows the
+two-line `allow` discarded the built-in exceptions. `claude auto-mode config` shows the
 effective lists. `crossSessionInbound` is `hold`: another session's message shows as a notice, not
 as a turn.
 
@@ -200,7 +221,8 @@ classifier refuses, so I apply such a change by hand.
 - A mistake a machine can catch becomes a hook, a test or a tool's error message, not a line of prose.
 - A rule that must hold every time goes in `CLAUDE.md` or a hook: a skill loads only when the model
   picks it. An agent that always needs a skill names it under `skills:` in its own file.
-- Add twelve requests that need it and six near misses to `evals/routing.json`.
+- Write twelve requests that need it and six near misses, none naming the skill, and check that it
+  loads for the first and not for the second.
 
 **What came from outside (2026-12-31).** Ideas only, rewritten here; no code or text was copied and
 none of these is installed. `skills/software`: Ponytail (the smallest-change ladder, the floor that
@@ -213,8 +235,33 @@ compaction, paths not pastes, a model named per dispatch, one fixer). `skills/ui
 word), Anthropic `frontend-design` (the default looks, words on the screen), UI UX Pro Max, Taste
 Skill. The skill-writing rules above: Anthropic `skill-creator`, superpowers, Matt Pocock's skills.
 Report style: `0xpili/simplified-technical-english`. Looked at and left out: caveman's voice (1% of
-the bill), Graphify (more tokens than grep in independent runs), every plugin's hooks and routers.
+the bill), Graphify (more tokens than grep in runs by a contributor and by users), every plugin's
+hooks and routers.
 Plugin and account-synced skills vary by installation.
+
+**The second sweep (2027-01-01).** The same rule: ideas rewritten, nothing installed, and no command
+to type. The skill files point here for their sources.
+`skills/software` (the production floor and `production.md`): compound-engineering's reviewer
+personas, Anthropic's `pr-review-toolkit` (the silent-failure reader), Sentry's
+`django-perf-review`, reliability-skills, Supabase's Postgres notes, Vercel's React notes, squawk's
+rule list, the Mercari and Google SRE launch checklists, and one study (arXiv 2612.04234: the
+agent's own tests caught 6 of 95 defects, running the system found 44).
+`skills/software/security.md`: this setup's earlier security rules, Anthropic's
+`security-guidance` plugin and `/security-review`, Sentry's and Trail of Bits' security skills,
+Supabase's notes and UpGuard's study of open tables, the OWASP lists for LLM and agentic
+applications, the SusVibes and SecPRBench studies (a rule in a prompt is not a control: run the
+check). `skills/ui-craft` and `measure.js`: Vercel's Web Interface Guidelines, Emil Kowalski's
+skills (`emil-design-eng`, `break-ui`, `mobile-native`), `baseline-ui`, OpenAI's frontend guide,
+Anthropic's prompting guide, Apple's HIG and accessibility-audit page, SwiftUI Pro,
+platform-design-skills. The done gate in `CLAUDE.md` names `/security-review` for a trust
+boundary, so that review does not wait for a skill to load.
+What it changed, on one made-up task (a list query, and a download of a link that a user pastes),
+Sonnet, a plain prompt: with the earlier skill 0 of 2 runs started a security review, with this one
+7 of 7 did, and in one run it found an internal address that the code still accepted. The code
+itself did not differ: every run, old skill or new, used one query and refused internal addresses.
+One task is not a benchmark. Looked at and left out: axe-core and a `DESIGN.md` linter (new
+dependencies), and Anthropic's `security-guidance` plugin as an install (inside a sandboxed session
+its hooks could not start, so it stays off until a run outside shows its review working).
 
 This tree is a mirror. A script builds it from my private tree and nobody edits it by hand: the
 build drops what names my own machines, and one private name anywhere stops it.

@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -18,12 +19,16 @@ SPOOL = ROOT / "otel"
 LIMITS = ("SESSION_ARCHIVE_MIN_FREE_GB", "SESSION_ARCHIVE_HOST_MAX_GB", "MORPH_IMPORT_FLOOR_GB", "MORPH_IMPORT_MAX_MB")
 
 
-def snapshot(codex):
-    """Keep the authoritative copy separate from both replaceable readers."""
+def snapshot(codex, out=None):
+    """Keep the authoritative copy separate from both replaceable readers.
+
+    `out` takes what the steps print. After a client it is stderr: the client's stdout is the
+    client's alone, and a caller may parse it.
+    """
     env = {k: v for k, v in os.environ.items()
            if k in LIMITS or not k.startswith(("SESSION_ARCHIVE", "MORPH_IMPORT"))}
     if not ARCHIVE.exists():
-        subprocess.run([BIN / "session-archive", "init", ARCHIVE], env=env, check=True)
+        subprocess.run([BIN / "session-archive", "init", ARCHIVE], env=env, stdout=out, check=True)
     steps = []
     for action in ("sweep", "verify"):
         steps.append(([BIN / "session-archive", action, "--archive", ARCHIVE] + (["--codex"] if codex else []), (0,)))
@@ -35,7 +40,7 @@ def snapshot(codex):
     failed = None
     for cmd, fine in steps:
         try:
-            status = subprocess.run(cmd, env=env).returncode
+            status = subprocess.run(cmd, env=env, stdout=out).returncode
             if status not in fine:
                 raise subprocess.CalledProcessError(status, cmd)
         except (OSError, subprocess.CalledProcessError) as error:
@@ -99,30 +104,31 @@ def main():
                    OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf")
     else:
         flags = []
-        for field, signal in (("exporter", "logs"), ("trace_exporter", "traces"), ("metrics_exporter", "metrics")):
-            target = endpoint + "/v1/" + signal
+        for field, kind in (("exporter", "logs"), ("trace_exporter", "traces"), ("metrics_exporter", "metrics")):
+            target = endpoint + "/v1/" + kind
             flags.extend(["-c", 'otel.%s={otlp-http={endpoint="%s",protocol="binary",headers={}}}' % (field, target)])
         argv = flags + ["-c", "otel.log_user_prompt=false", "-c", "otel.log_agent_responses=false",
                         "-c", "otel.tool_result.max_bytes=0"] + argv
+    # Ctrl-C goes to the whole foreground group. The client answers it, and so does the snapshot
+    # step that is running: a handler that is a function is the default again in each child. The
+    # launcher itself only waits, however many arrive, so the client's status always comes back.
+    # A caller that ignores Ctrl-C (a background job) keeps that, and its client inherits it.
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+        signal.signal(signal.SIGINT, lambda *_: None)
     try:
-        running = subprocess.Popen([client] + argv, env=env)
-        while True:
-            try:
-                result = running.wait()
-                break
-            except KeyboardInterrupt:
-                continue  # the terminal sent Ctrl-C to the client too: wait for its answer
+        result = subprocess.Popen([client] + argv, env=env).wait()
     finally:
         server.shutdown()
         server.server_close()
     print("Local OTLP batches " + json.dumps(spool._received), file=sys.stderr)
     if client == "claude" or (Path(env.get("CODEX_HOME") or Path.home() / ".codex") / "sessions").is_dir():
         try:
-            snapshot(client == "codex")
+            snapshot(client == "codex", out=sys.stderr)
         except (OSError, subprocess.CalledProcessError) as error:
             # The client's exit status is the answer. A later snapshot takes what this one left.
             print("agent-capture: snapshot not complete: %s" % error, file=sys.stderr)
-    return result
+    # A client that signal N killed: 128 + N, as a shell reports it. Not 256 - N.
+    return result if result >= 0 else 128 - result
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ what it proves are under *Verify the hooks work* there.
 
 `CLAUDE.md` is always loaded, so it's the most valuable context to keep lean. Edit it:
 
-- The first section names the seven skills and when to load each. Delete the line for a skill you
+- The first section names the nine skills and when to load each. Delete the line for a skill you
   won't use: `homelab` and `networking` if you run no infrastructure, `containment` if you use no
   sandbox.
 - The "How I work", "Never without my explicit ok", secrets, and continuity sections are general —
@@ -82,7 +82,7 @@ prompt for 20 minutes) has its own, `CLAUDE_AWAY=off`.
 
 ## Beside other tools
 
-Nothing here needs anything beyond Claude Code: `install.sh` into an empty home is the whole setup
+Nothing here needs anything beyond Claude Code and `python3`: `install.sh` into an empty home is the whole setup
 (`bin/test_install.sh` proves it). Three tools from the same workshop pair with it, each optional,
 each absent without a trace:
 

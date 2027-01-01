@@ -5,7 +5,12 @@ import http.client
 import importlib.util
 import io
 import json
+import socket
+import ssl
+import subprocess
+import sys
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -31,6 +36,9 @@ class TestSpool(unittest.TestCase):
         spool.MAX_BYTES = 10000
         spool.UPSTREAM = "https://example.invalid"
         spool.TOKEN = "fake"
+        spool.CA, spool.INSECURE = "", False
+        spool._said.clear()
+        spool._received.update(dict.fromkeys(spool._received, 0))
 
     def test_private(self):
         spool.write_spool("/v1/logs", "application/json", b"{}")
@@ -58,17 +66,262 @@ class TestSpool(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return "http://127.0.0.1:%d" % srv.server_port
 
+    def answering(self, code, seen, location=None):
+        """A real upstream that gives one status to every request, and notes what reached it."""
+        class Upstream(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(code)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            do_GET = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        return self.serve(Upstream)
+
+    def counts(self):
+        return len(list(spool.SPOOL_DIR.glob("*.spool"))), len(list(spool.DEAD_DIR.glob("*.spool")))
+
+    def start(self, **settings):
+        """The real script, as the service runs it: (process, base URL). No flush cycle in a test's life."""
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = dict({"PATH": os.environ["PATH"], "HOME": tmp.name, "SPOOL_DIR": tmp.name + "/spool",
+                    "SPOOL_LISTEN_PORT": str(port), "SPOOL_FLUSH_INTERVAL": "3600"}, **settings)
+        proc = subprocess.Popen([sys.executable, str(HERE / "otel-spooler.py")], env=env,
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 15
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        return proc, "http://127.0.0.1:%d" % port
+
+    def stop(self, proc):
+        proc.terminate()
+        return proc.communicate(timeout=10)[1]
+
+    def test_bad_setting_turns_forwarding_off_not_capture(self):
+        """A bad URL or token must not stop the receiver. It says why once and keeps every batch."""
+        for settings, name in (
+                ({"SPOOL_UPSTREAM": "otlp.example.com", "SPOOL_TOKEN": "s3cr3t-value"}, "SPOOL_UPSTREAM"),
+                ({"SPOOL_UPSTREAM": "http://127.0.0.1:9", "SPOOL_TOKEN": "s3cr3t-value\r"}, "SPOOL_TOKEN")):
+            proc, url = self.start(**settings)
+            self.assertIsNone(proc.poll(), "the receiver stopped on a bad " + name)
+            req = urllib.request.Request(url + "/v1/logs", data=b"{}", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                self.assertEqual(r.status, 200)
+            with urllib.request.urlopen(url + "/status", timeout=3) as r:
+                status = json.load(r)
+            err = self.stop(proc)
+            self.assertEqual(status["pending"], 1)
+            self.assertTrue(status["forwarding"].startswith("off: " + name), status)
+            self.assertEqual(len([x for x in err.splitlines() if name in x]), 1, err)
+            self.assertNotIn("s3cr3t", err + json.dumps(status))
+
+    def test_status_says_forwarding(self):
+        spool.UPSTREAM = ""
+        url = self.serve(spool.Handler)
+        with urllib.request.urlopen(url + "/status", timeout=3) as r:
+            self.assertEqual(json.load(r)["forwarding"], "off: SPOOL_UPSTREAM is not set")
+        spool.UPSTREAM = "https://example.invalid"
+        with urllib.request.urlopen(url + "/status", timeout=3) as r:
+            self.assertEqual(json.load(r)["forwarding"], "on")
+
+    def test_token_over_plain_http_is_a_warning(self):
+        """A token for a host that is not loopback, over http://: one line, and forwarding stays on."""
+        for url, token, warned in (
+                ("http://collector.lan:4318", "fake", True), ("HTTP://192.0.2.1", "fake", True),
+                ("http://collector.lan:4318", "", False), ("https://collector.lan", "fake", False),
+                ("http://127.0.0.1:4318", "fake", False), ("http://localhost:4318", "fake", False),
+                ("http://[::1]:4318", "fake", False), ("", "fake", False)):
+            spool.UPSTREAM, spool.TOKEN = url, token
+            self.assertEqual(bool(spool.upstream_warning()), warned, url)
+            self.assertNotIn("fake", spool.upstream_warning())
+        proc, url = self.start(SPOOL_UPSTREAM="http://192.0.2.1:9", SPOOL_TOKEN="s3cr3t-value")
+        with urllib.request.urlopen(url + "/status", timeout=3) as r:
+            status = json.load(r)
+        err = self.stop(proc)
+        self.assertEqual(status["forwarding"], "on")
+        self.assertEqual(len([x for x in err.splitlines() if "plain http://" in x]), 1, err)
+        self.assertNotIn("s3cr3t", err)
+
+    def test_capital_scheme_gets_tls_settings(self):
+        """HTTPS:// is https: SPOOL_CA and SPOOL_INSECURE must still apply."""
+        spool.UPSTREAM, spool.INSECURE = "HTTPS://otlp.example.com", True
+        ctx = spool._ssl_ctx()
+        self.assertIsNotNone(ctx, "no TLS settings for HTTPS://")
+        self.assertEqual(ctx.verify_mode, ssl.CERT_NONE)
+
+    def test_malformed_url_is_a_named_fault(self):
+        """A URL the parser refuses is one line about SPOOL_UPSTREAM, not a traceback."""
+        for bad in ("https://[::1", "http://127.0.0.1:443443"):
+            spool.UPSTREAM = bad
+            self.assertIn("SPOOL_UPSTREAM", spool.check_upstream() or "", bad)
+
+    def test_redirect_never_carries_the_token(self):
+        """A redirect is not followed: the other host sees no request and no token, and the batch stays."""
+        spool.write_spool("/v1/logs", "application/json", b"{}")
+        for code in (301, 302, 303, 307, 308):
+            other, first = [], []
+            elsewhere = self.answering(200, other).replace("127.0.0.1", "localhost")
+            spool.UPSTREAM = self.answering(code, first, location=elsewhere + "/elsewhere")
+            self.flush_once()
+            self.assertEqual(other, [], code)
+            self.assertEqual(first, [("POST", "/v1/logs", "Bearer fake")], code)
+            self.assertEqual(self.counts(), (1, 0), code)
+
+    def test_status_from_a_real_upstream(self):
+        """The real forward() and a real reply: a status about the upstream keeps both batches."""
+        for body in (b"one", b"two"):
+            spool.write_spool("/v1/logs", "application/x-protobuf", body)
+        for code in (401, 404, 405, 407, 421, 500):
+            seen = []
+            spool.UPSTREAM = self.answering(code, seen)
+            self.flush_once()
+            self.assertEqual((len(seen), self.counts()), (1, (2, 0)), code)
+        seen = []
+        spool.UPSTREAM = self.answering(400, seen)
+        self.flush_once()
+        self.assertEqual((len(seen), self.counts()), (2, (0, 2)))
+
+    def test_second_outage_is_said_again(self):
+        """The log names the real cause, once for each outage. A file it cannot read is said once for good."""
+        target = spool.SPOOL_DIR / "elsewhere"
+        target.write_bytes(b"x")
+        (spool.SPOOL_DIR / ("0" * 20 + "-000000.spool")).symlink_to(target)  # read_spool refuses a link
+        refused = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        spool.write_spool("/v1/logs", "application/json", b"{}")
+        with patch.object(spool, "log") as log:
+            with patch.object(spool, "forward", side_effect=refused):
+                self.flush_once()
+                self.flush_once()
+            with patch.object(spool, "forward"):
+                self.flush_once()
+            spool.write_spool("/v1/logs", "application/json", b"{}")
+            with patch.object(spool, "forward", side_effect=refused):
+                self.flush_once()
+                self.flush_once()
+        down = "cannot reach the upstream (ConnectionRefusedError); keeping queue"
+        self.assertEqual([call.args[0] for call in log.call_args_list],
+                         ["cannot read %s-000000.spool; left in place" % ("0" * 20), down,
+                          "forwarded 1 spooled request(s)", down])
+
+    def test_folder_in_spool_costs_nothing(self):
+        """A folder named like a batch is left and named once. No descriptor stays open for it."""
+        (spool.SPOOL_DIR / "0001.spool").mkdir()
+        spool.write_spool("/v1/logs", "application/json", b"good")
+        with patch.object(spool, "forward") as forward, patch.object(spool, "log") as log:
+            self.flush_once()
+            before = len(os.listdir("/dev/fd"))
+            for _ in range(5):
+                self.flush_once()
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
+        self.assertEqual([call.args[1] for call in forward.call_args_list], [b"good"])
+        self.assertTrue((spool.SPOOL_DIR / "0001.spool").is_dir())
+        self.assertEqual([call.args[0] for call in log.call_args_list],
+                         ["cannot read 0001.spool; left in place", "forwarded 1 spooled request(s)"])
+
+    def test_folder_in_spool_does_not_break_the_cap(self):
+        """The cap never counts or evicts what is not a file. Each export is still taken, and the cap holds."""
+        (spool.SPOOL_DIR / "0001.spool").mkdir()
+        spool.MAX_BYTES = 3000
+        for _ in range(6):
+            spool.write_spool("/v1/logs", "application/json", b"x" * 1000)
+        held = sum(x.stat().st_size for x in spool.SPOOL_DIR.glob("*.spool") if x.is_file())
+        self.assertLessEqual(held, spool.MAX_BYTES)
+        self.assertTrue((spool.SPOOL_DIR / "0001.spool").is_dir())
+        self.assertEqual(spool._received["/v1/logs"], 6)
+
+    def test_fifo_in_spool_does_not_block(self):
+        """A FIFO named like a batch has no writer. The flusher must not wait for one."""
+        fifo = spool.SPOOL_DIR / "0001.spool"
+        os.mkfifo(fifo)
+        spool.write_spool("/v1/logs", "application/json", b"good")
+        with patch.object(spool, "forward") as forward, patch.object(spool, "log") as log:
+            cycle = threading.Thread(target=self.flush_once, daemon=True)
+            cycle.start()
+            cycle.join(5)
+            blocked = cycle.is_alive()
+            if blocked:  # let the thread go, so the patches above can end
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                cycle.join(5)
+        self.assertFalse(blocked, "the flusher waits on a FIFO")
+        self.assertEqual([call.args[1] for call in forward.call_args_list], [b"good"])
+        self.assertTrue(fifo.exists())
+        self.assertIn("cannot read 0001.spool; left in place", [call.args[0] for call in log.call_args_list])
+
+    def test_deep_json_record_goes_alone(self):
+        """Metadata that nests past the parser's depth is one bad record. The flusher goes on."""
+        head = b"[" * 8000
+        (spool.SPOOL_DIR / "0001.spool").write_bytes(len(head).to_bytes(4, "big") + head + b"body")
+        spool.write_spool("/v1/logs", "application/json", b"good")
+        with patch.object(spool, "forward") as forward:
+            self.flush_once()
+        self.assertEqual([call.args[1] for call in forward.call_args_list], [b"good"])
+        self.assertEqual(self.counts(), (0, 1))
+
+    def test_idle_connection_is_closed(self):
+        """A connection that sends nothing must not hold a thread and a descriptor for good."""
+        self.assertIsNotNone(spool.Handler.timeout, "the receiver has no idle limit")
+        self.assertLessEqual(spool.Handler.timeout, 30)
+
+        class Quick(spool.Handler):
+            timeout = 0.3
+
+        url = self.serve(Quick)
+        idle = socket.create_connection(("127.0.0.1", int(url.rsplit(":", 1)[1])))
+        self.addCleanup(idle.close)
+        idle.settimeout(5)
+        self.assertEqual(idle.recv(1), b"")  # the server closed it; this side's own limit is 5 s
+
     def test_upstream_fault_keeps_queue(self):
         """A status that speaks of the upstream moves nothing: one bad minute must not empty the queue."""
         for body in (b"one", b"two"):
             spool.write_spool("/v1/logs", "application/x-protobuf", body)
-        for code in (301, 401, 403, 408, 500, 501):
+        for code in (301, 302, 401, 403, 404, 405, 407, 408, 421, 429, 500, 501, 503):
             err = urllib.error.HTTPError("url", code, "upstream", {}, io.BytesIO())
             with patch.object(spool, "forward", side_effect=err) as forward:
                 self.flush_once()
             self.assertEqual(forward.call_count, 1, code)
             self.assertEqual(len(list(spool.SPOOL_DIR.glob("*.spool"))), 2, code)
             self.assertEqual(list(spool.DEAD_DIR.glob("*.spool")), [], code)
+
+    def test_one_unserved_path_does_not_hold_the_others(self):
+        """404 or 405 speaks of one signal path (a collector with no metrics pipeline): its batches
+        wait, untried after the first, and the other paths still leave."""
+        for code in (404, 405):
+            for path in ("/v1/metrics", "/v1/metrics", "/v1/traces", "/v1/logs"):
+                spool.write_spool(path, "application/x-protobuf", b"x")
+            tried = []
+
+            def fake(meta, body, code=code, tried=tried):
+                tried.append(meta["path"])
+                if meta["path"] == "/v1/metrics":
+                    raise urllib.error.HTTPError("url", code, "no such path", {}, io.BytesIO())
+
+            with patch.object(spool, "forward", side_effect=fake):
+                self.flush_once()
+            self.assertEqual(tried, ["/v1/metrics", "/v1/traces", "/v1/logs"], code)
+            left = sorted(spool.SPOOL_DIR.glob("*.spool"))
+            self.assertEqual([spool.read_spool(f)[0]["path"] for f in left], ["/v1/metrics"] * 2, code)
+            self.assertEqual(list(spool.DEAD_DIR.glob("*.spool")), [], code)
+            for f in left:
+                f.unlink()
 
     def test_rejected_batch_goes_alone(self):
         """A batch the upstream calls malformed is quarantined, and the one behind it still leaves."""
@@ -89,11 +342,15 @@ class TestSpool(unittest.TestCase):
         """The client library refusing a token or a URL is the same for every batch: nothing moves."""
         for body in (b"one", b"two"):
             spool.write_spool("/v1/logs", "application/x-protobuf", body)
-        with patch.object(spool, "forward", side_effect=ValueError("Invalid header value")) as forward:
+        refusal = ValueError("Invalid header value b'Bearer s3cr3t-value'")  # the text holds the token
+        with patch.object(spool, "forward", side_effect=refusal) as forward, patch.object(spool, "log") as log:
             self.flush_once()
-        self.assertEqual(forward.call_count, 1)
+            self.flush_once()
+        self.assertEqual(forward.call_count, 2)
         self.assertEqual(len(list(spool.SPOOL_DIR.glob("*.spool"))), 2)
         self.assertEqual(list(spool.DEAD_DIR.glob("*.spool")), [])
+        self.assertEqual([call.args[0] for call in log.call_args_list],
+                         ["cannot send (ValueError); check SPOOL_UPSTREAM and SPOOL_TOKEN"])
 
     def test_unreachable_upstream_says_so_once(self):
         """A queue that stays must give its reason, and not on every cycle."""
@@ -118,12 +375,14 @@ class TestSpool(unittest.TestCase):
         record("0003.spool", {"path": "/v1/logs", "content_type": "text/plain\r\nX-Extra: 1"})
         record("0004.spool", {"path": ["/v1/logs"]})
         (spool.SPOOL_DIR / "0005.spool").write_bytes(b"x")
+        record("0006.spool", {"path": "/v1/logs", "content_type": "application/json",
+                              "content_encoding": "gzip\r\nX-Extra: 1"})
         spool.write_spool("/v1/logs", "application/json", b"good")
         with patch.object(spool, "forward") as forward:
             self.flush_once()
         self.assertEqual([call.args[1] for call in forward.call_args_list], [b"good"])
         self.assertEqual(list(spool.SPOOL_DIR.glob("*.spool")), [])
-        self.assertEqual(len(list(spool.DEAD_DIR.glob("*.spool"))), 5)
+        self.assertEqual(len(list(spool.DEAD_DIR.glob("*.spool"))), 6)
 
     def test_any_2xx_is_delivered(self):
         """Some backends answer an OTLP write with 204. The batch is sent once, not every cycle."""
@@ -159,22 +418,20 @@ class TestSpool(unittest.TestCase):
         self.assertTrue(first.is_symlink())
 
     def test_upstream_must_be_a_url(self):
-        """A host with no scheme, or a token with a line ending, stops the start."""
-        for bad in ("otlp.example.com", "ftp://example.com", "https://",
+        """A host with no scheme, or a token with a line ending, is a fault with a name."""
+        for bad in ("otlp.example.com", "ftp://example.com", "https://", "http://:4318", "https://user@",
                     "https://otlp.example.com\r", "https://otlp.example.com/a b"):
             spool.UPSTREAM = bad
-            with self.assertRaises(SystemExit):
-                spool.check_upstream()
+            self.assertIn("SPOOL_UPSTREAM", spool.check_upstream(), bad)
         for good in ("", "http://127.0.0.1:4318", "https://otlp.example.com"):
             spool.UPSTREAM = good
-            spool.check_upstream()
+            self.assertEqual(spool.check_upstream(), "", good)
         for bad in ("fake\r", "fake\n", "f\u00e4ke"):
             spool.TOKEN = bad
-            with self.assertRaises(SystemExit) as stop:
-                spool.check_upstream()
-            self.assertNotIn(bad.strip(), str(stop.exception.code))
+            self.assertIn("SPOOL_TOKEN", spool.check_upstream())
+            self.assertNotIn(bad.strip(), spool.check_upstream())
         spool.TOKEN = ""
-        spool.check_upstream()
+        self.assertEqual(spool.check_upstream(), "")
 
     def test_dead_bound(self):
         spool.DEAD_DIR.mkdir()
