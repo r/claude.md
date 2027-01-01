@@ -26,7 +26,9 @@ Stdlib only. Config via env (all optional except the upstream):
 
 If SPOOL_UPSTREAM is unset, it still accepts + spools (useful to prove capture),
 but nothing drains — set it to forward. A SPOOL_UPSTREAM or SPOOL_TOKEN that no request
-can carry does the same: one log line names the fault, and GET /status repeats it.
+can carry does the same, and so does a token for plain http:// to a host that is not loopback:
+one log line names the fault, and GET /status repeats it.
+A loopback listener answers 403 to a request whose Host names another machine.
 """
 import errno
 import http.client
@@ -190,8 +192,15 @@ def plain(value):
     return isinstance(value, str) and value.isascii() and value.isprintable()
 
 
+def loopback(host):
+    try:
+        return host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def check_upstream():
-    """The fault in a URL or a token that no request can carry, in words. "" when there is none.
+    """The fault in a URL or a token that must not be sent, in words. "" when there is none.
 
     The line names the setting and never its value: the value can be the token.
     """
@@ -205,19 +214,8 @@ def check_upstream():
         return "SPOOL_UPSTREAM must be an http:// or https:// URL: ASCII, no space, no line ending"
     if not plain(TOKEN):
         return "SPOOL_TOKEN must be printable ASCII with no line ending"
-    return ""
-
-
-def upstream_warning():
-    """One line when the token would cross a network in the clear. "" when it would not."""
-    parts = urllib.parse.urlsplit(UPSTREAM)
-    host = parts.hostname or ""
-    try:
-        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        local = False
-    if TOKEN and parts.scheme == "http" and not local:
-        return "SPOOL_TOKEN goes over plain http:// to a host that is not loopback; the path can read it"
+    if TOKEN and parts.scheme == "http" and not loopback(parts.hostname or ""):
+        return "SPOOL_TOKEN would cross the network in plain http:// (the upstream is not loopback)"
     return ""
 
 
@@ -310,7 +308,17 @@ def flusher():
 class Handler(BaseHTTPRequestHandler):
     timeout = 10  # seconds a connection may stay silent, from the accept on
 
+    def foreign(self):
+        """A loopback listener, and a Host that names another machine: a web page did DNS rebinding."""
+        try:
+            host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname or ""
+        except ValueError:
+            host = ""
+        return loopback(HOST) and not loopback(host)
+
     def do_POST(self):
+        if self.foreign():
+            return self.send_error(403)
         if self.path not in PATHS:
             return self.send_error(404)
         sizes = self.headers.get_all("Content-Length", [])
@@ -343,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.foreign():
+            return self.send_error(403)
         if self.path == "/healthz":
             self.reply("text/plain", b"ok\n")
         elif self.path == "/status":
@@ -380,8 +390,6 @@ def main():
         # batch, and the client drops each export. So: say why, forward nothing, keep every batch.
         UPSTREAM = ""
         log(f"{_fault}; forwarding is off, capture goes on")
-    elif upstream_warning():
-        log(upstream_warning())
     prepare_spool()
     threading.Thread(target=flusher, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)

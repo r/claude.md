@@ -14,6 +14,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -142,23 +143,61 @@ class TestSpool(unittest.TestCase):
         with urllib.request.urlopen(url + "/status", timeout=3) as r:
             self.assertEqual(json.load(r)["forwarding"], "on")
 
-    def test_token_over_plain_http_is_a_warning(self):
-        """A token for a host that is not loopback, over http://: one line, and forwarding stays on."""
-        for url, token, warned in (
+    def test_token_over_plain_http_turns_forwarding_off(self):
+        """A token for a host that is not loopback, over http://: a named fault. Every batch is kept."""
+        for url, token, refused in (
                 ("http://collector.lan:4318", "fake", True), ("HTTP://192.0.2.1", "fake", True),
                 ("http://collector.lan:4318", "", False), ("https://collector.lan", "fake", False),
                 ("http://127.0.0.1:4318", "fake", False), ("http://localhost:4318", "fake", False),
                 ("http://[::1]:4318", "fake", False), ("", "fake", False)):
             spool.UPSTREAM, spool.TOKEN = url, token
-            self.assertEqual(bool(spool.upstream_warning()), warned, url)
-            self.assertNotIn("fake", spool.upstream_warning())
+            self.assertEqual("plain http://" in spool.check_upstream(), refused, url)
+            self.assertNotIn("fake", spool.check_upstream())
         proc, url = self.start(SPOOL_UPSTREAM="http://192.0.2.1:9", SPOOL_TOKEN="s3cr3t-value")
+        req = urllib.request.Request(url + "/v1/logs", data=b"{}", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            self.assertEqual(r.status, 200)
         with urllib.request.urlopen(url + "/status", timeout=3) as r:
             status = json.load(r)
         err = self.stop(proc)
-        self.assertEqual(status["forwarding"], "on")
+        self.assertTrue(status["forwarding"].startswith("off: SPOOL_TOKEN"), status)
+        self.assertEqual(status["pending"], 1)
         self.assertEqual(len([x for x in err.splitlines() if "plain http://" in x]), 1, err)
-        self.assertNotIn("s3cr3t", err)
+        self.assertNotIn("s3cr3t", err + json.dumps(status))
+
+    def test_a_request_that_names_another_host_is_refused(self):
+        """A web page that points its own name at 127.0.0.1 sends that name as Host. It gets 403."""
+        proc, url = self.start()
+        port = int(url.rsplit(":", 1)[1])
+
+        def ask(host, method="POST", path="/v1/logs"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.putrequest(method, path, skip_host=True)
+            if host is not None:
+                conn.putheader("Host", host)
+            if method == "POST":
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", "2")
+            conn.endheaders(b"{}" if method == "POST" else None)
+            code = conn.getresponse().status
+            conn.close()
+            return code
+
+        for host in ("evil.example:%d" % port, "evil.example", "192.0.2.5:%d" % port, None, "[::1",
+                     "127.0.0.1.evil.example", "localhost.evil.example:%d" % port, "127.0.0.1@evil.example"):
+            self.assertEqual(ask(host), 403, host)
+            self.assertEqual(ask(host, "GET", "/status"), 403, host)
+        for host in ("127.0.0.1:%d" % port, "localhost:%d" % port, "LOCALHOST", "[::1]:%d" % port, "127.0.0.2"):
+            self.assertEqual(ask(host), 200, host)
+        with urllib.request.urlopen(url + "/status", timeout=3) as r:
+            self.assertEqual(json.load(r)["pending"], 5, "only the five local requests are kept")
+        self.stop(proc)
+        # A listener that the owner opened to a network takes any name: the check is for loopback.
+        handler = spool.Handler.__new__(spool.Handler)
+        handler.headers = {"Host": "collector.lan:4318"}
+        self.assertTrue(handler.foreign())
+        with patch.object(spool, "HOST", "0.0.0.0"):
+            self.assertFalse(handler.foreign())
 
     def test_capital_scheme_gets_tls_settings(self):
         """HTTPS:// is https: SPOOL_CA and SPOOL_INSECURE must still apply."""
@@ -267,6 +306,7 @@ class TestSpool(unittest.TestCase):
 
     def test_deep_json_record_goes_alone(self):
         """Metadata that nests past the parser's depth is one bad record. The flusher goes on."""
+        # Python 3.13 and later parse deeper than the 8,192-byte cap holds: there this is plain bad JSON.
         head = b"[" * 8000
         (spool.SPOOL_DIR / "0001.spool").write_bytes(len(head).to_bytes(4, "big") + head + b"body")
         spool.write_spool("/v1/logs", "application/json", b"good")
@@ -499,6 +539,19 @@ class TestSpool(unittest.TestCase):
                              "OTEL_TRACES_EXPORTER=otlp", "OTEL_LOGS_EXPORTER=otlp", "OTEL_METRICS_EXPORTER=otlp"]:
                     self.assertIn("export " + line, text.splitlines())
                 self.assertNotIn("export OTEL_LOG_USER_PROMPTS=1", text.splitlines())
+                self.assertNotIn("/tmp/otel-spooler", text, "the service log is in a folder any user can write")
+
+    def test_bootstrap_sees_forwarding_off(self):
+        """The bootstrap's last step must not report a healthy path when the receiver forwards nothing."""
+        if not (HERE / "claude-bootstrap").is_file():
+            self.skipTest("no bootstrap in this tree")
+        found = re.search(r"sed -n '(s/[^']*forwarding[^']*)'", (HERE / "claude-bootstrap").read_text())
+        self.assertIsNotNone(found, "the bootstrap does not read /status")
+        spool.UPSTREAM = ""
+        with patch.object(spool, "_fault", "SPOOL_TOKEN would cross the network"), \
+                urllib.request.urlopen(self.serve(spool.Handler) + "/status", timeout=3) as r:
+            seen = subprocess.run(["sed", "-n", found.group(1)], input=r.read(), capture_output=True).stdout
+        self.assertEqual(seen.strip(), b"SPOOL_TOKEN would cross the network")
 
 
 if __name__ == "__main__":

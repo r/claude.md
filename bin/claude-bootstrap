@@ -334,7 +334,7 @@ EOF
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>/tmp/otel-spooler.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/otel-spooler.log</string>
 </dict>
 </plist>
 EOF
@@ -393,11 +393,17 @@ if $WITH_OTEL; then
   else
     warn "spooler did not answer on localhost:4318 (got '$CODE')."
     warn "  Claude is UNAFFECTED (the export just fails fast), but nothing is recorded."
-    warn "  logs: /tmp/otel-spooler.log"
+    if [ "$OS" = mac ]; then warn "  logs: $HOME/Library/Logs/otel-spooler.log"
+    else warn "  logs: journalctl --user -u otel-spooler"; fi
   fi
+  # A setting the spooler refuses: it keeps each batch and forwards none, and /status says why.
+  FWD="$(curl -s -m 5 http://127.0.0.1:4318/status 2>/dev/null | sed -n 's/.*"forwarding": "off: \([^"]*\)".*/\1/p')"
   # Is the backend reachable right now? Purely informational: unreachable is the
   # normal, handled case — that's the whole point of the spooler.
-  if curl -s -o /dev/null -m 5 --cacert "$TLS_DIR/ca-chain.pem" "$OTEL_UPSTREAM" 2>/dev/null; then
+  if [ -n "$FWD" ]; then
+    warn "spooler keeps each batch but forwards none: $FWD"
+    warn "  Correct the value in the profile, then run this script again."
+  elif curl -s -o /dev/null -m 5 --cacert "$TLS_DIR/ca-chain.pem" "$OTEL_UPSTREAM" 2>/dev/null; then
     ok "backend reachable — spool will drain now"
   else
     ok "backend not reachable right now (off-network?) — exports will buffer and replay on reconnect"

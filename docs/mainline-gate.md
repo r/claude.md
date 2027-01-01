@@ -23,8 +23,8 @@ No marker file and no `.claude/` directory lands in someone else's tree. A root 
 `Co-Authored-By: Claude` means Claude scaffolded it, and a repo Claude started doesn't grow a human
 mainline because I edited a file in it. A root commit of mine makes it mine; it is mine *alone*
 while every author address is my `user.email`, one of my `guardrail.me` addresses in git's config,
-Claude's, or a bot's. Fails closed: no repo, no commits, disagreeing roots, or a git error all read
-as human.
+Claude's, or a bot's. Fails closed: no repo, no commits, a shallow clone, disagreeing roots, or a git error
+all read as human.
 
 ```bash
 ~/.claude/bin/repo-origin [path]                       # the verdict, and why
@@ -55,6 +55,7 @@ classifier used to:
 | The same in a **human** repo, or with nobody in the session | asks |
 | `--force`, `-f`, `+branch`, `--delete`, `:branch`, `--mirror`, `--prune` | asks, on any branch |
 | A URL, a path or an expanded word as the destination; `--repo` | asks |
+| A word with a brace or a wildcard (`{a,b}`, `refs/heads/*`) | asks |
 | `--receive-pack` / `--exec`; `git -c … push` | asks |
 | A push option that makes the server merge (`merge_request.merge_when_pipeline_succeeds`) | asks |
 | Lands on main | the three answers above |

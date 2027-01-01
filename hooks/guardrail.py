@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 # Callable from typing, NOT collections.abc: subscripting the collections.abc
 # version (`Callable[[], ...]`) is PEP 585 and also needs 3.9. typing.Callable
@@ -145,9 +146,18 @@ def _unknown_origin(_segment: str) -> str | None:
     return None
 
 
+def _words(segment: str) -> list[str]:
+    """The words of a segment as git gets them: the shell has removed quotes and backslashes.
+    `'+main'` is `+main`. A segment with an open quote is split on spaces, as before."""
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
 def push_repo_dir(segment: str, cwd: str) -> str:
     """The repo a `git … push` acts on: its -C directory, else the session cwd."""
-    tokens = segment.split()
+    tokens = _words(segment)
     if "push" in tokens:
         tokens = tokens[: tokens.index("push")]
     for i, token in enumerate(tokens[:-1]):
@@ -162,7 +172,7 @@ def push_rewrites(segment: str) -> bool:
     (`-d`, `--delete`, `:branch`), `--mirror` or `--prune`. A plain push cannot
     rewrite the remote: the server refuses anything that is not a fast-forward.
     An option's value read as a refspec only errs toward True, toward asking."""
-    tokens = segment.split()
+    tokens = _words(segment)
     rest = tokens[tokens.index("push") + 1 :] if "push" in tokens else tokens
     for token in rest:
         if token.startswith("--"):
@@ -178,9 +188,9 @@ def push_rewrites(segment: str) -> bool:
 
 def push_leased_only(segment: str) -> bool:
     """True if `--force-with-lease` is the only thing here that can rewrite."""
-    tokens = segment.split()
+    tokens = _words(segment)
     kept = [t for t in tokens if not t.startswith(("--force-with-lease", "--force-if-includes"))]
-    return len(kept) != len(tokens) and not push_rewrites(" ".join(kept))
+    return len(kept) != len(tokens) and not push_rewrites(" ".join(shlex.quote(t) for t in kept))
 
 
 # `Bash(git push:*)` is an allow rule (2026-12-31), so no classifier and no
@@ -200,12 +210,14 @@ def push_odd_shape(segment: str) -> str | None:
     option's value. A remote's name is letters, digits, `.`, `_` and `-`;
     anything else (a URL, a path, a quoted or expanded word) is not read as one.
     That errs toward asking."""
-    tokens = segment.split()
+    tokens = _words(segment)
     if "push" not in tokens:
         return None
     at = tokens.index("push")
     if "-c" in tokens[:at]:
         return "it overrides git's configuration for this one push (`-c`)"
+    if any(c in token for token in tokens[at + 1 :] for c in "{*?["):
+        return "a word of it has a brace or a wildcard, so it may name other branches"
     if PUSH_SERVER_MERGE.search(segment):
         return "it asks the server to merge the branch by itself"
     dest: str | None = None
@@ -253,7 +265,7 @@ def push_targets_default(segment: str, branch_of: BranchFn) -> bool:
     passed as separate tokens can be misparsed as refspecs; that only adds
     candidates, i.e. errs toward asking, never toward silence.
     """
-    tokens = segment.split()
+    tokens = _words(segment)
     if "push" not in tokens:
         return True  # regex matched but shape is odd — err toward asking
     rest = tokens[tokens.index("push") + 1 :]
@@ -275,7 +287,7 @@ def push_targets_default(segment: str, branch_of: BranchFn) -> bool:
             # `git push origin "$BRANCH"`: the target is decided at run time,
             # the usual shape inside a script. It could be main, so ask.
             return True
-        if dst == "HEAD":
+        if dst in ("HEAD", "@"):  # `@` alone is git's short name for HEAD
             branch = branch_of()
             if branch is None or branch in DEFAULT_BRANCHES:
                 return True
@@ -325,6 +337,8 @@ def _heredoc_starts(line: str) -> list[tuple[bool, str]]:
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)")
+# `2>&1`, `>&2`, `&>log`: a redirect. Its `&` ends no command, so it must not split the line.
+AMP_REDIRECT = re.compile(r"\d*[<>]&[\d-]*|&>>?")
 HEREDOC_WORD = r"-?\s*(?:'[^']+'|\"[^\"]+\"|\\?[^\s;&|<>()]+)"
 PIPED_ON = re.compile(HEREDOC_WORD + r"[^|;&\n]*\|(?!\|)([^|;&\n]*)")
 COMPOUND_END = {"done", "fi", "esac", "}", ")"}
@@ -360,7 +374,8 @@ def _feeds_a_shell(line: str) -> bool:
     body fed to `while read l; do eval "$l"; done`. _segments skips those bodies.
     """
     for op in HEREDOC_OP.finditer(line):
-        head, tail = line[: op.start()], line[op.end():]
+        head = AMP_REDIRECT.sub(" ", line[: op.start()])
+        tail = AMP_REDIRECT.sub(" ", line[op.end():]).replace("|&", "|")
         segments = SEGMENT.split(head)
         last = WRAPPER.sub("", segments[-1].strip()).split()
         compound = (not last or last[0] in COMPOUND_END or last[0].startswith(("}", ")", "("))
@@ -377,7 +392,7 @@ def _heredoc_reader(line: str) -> str:
     """Who reads the heredoc this line opens: "shell", "python" or "" (data)."""
     if _feeds_a_shell(line):
         return "shell"
-    head = SEGMENT.split(line.split("<<", 1)[0])[-1]
+    head = SEGMENT.split(AMP_REDIRECT.sub(" ", line.split("<<", 1)[0]))[-1]
     words = _unwrap(_split_redirects(_tokens(head))[0])
     if not words or not PYTHON_WORD.match(words[0].rsplit("/", 1)[-1]):
         return ""
@@ -801,11 +816,11 @@ def _first_hit(
                 return "ask", "this push can delete or rewrite a branch on the remote", PUSH_REWRITE_HINT
             # The gate protects ANOTHER person's mainline. A repo Claude started
             # has none. A repo whose every commit is its owner's or Claude's has
-            # none either, as long as the push only fast-forwards (the owner,
+            # none either. Both only as long as the push only fast-forwards (the owner,
             # 2026-12-30: 49 of 49 such asks were approved). Anything we can't
             # classify reads as human — see _repo_origin.
             origin = origin_of(text)
-            if origin == "claude":
+            if origin == "claude" and not push_rewrites(text):
                 waive("push-main:claude", text, "the repo was started by Claude")
                 continue
             if origin == "solo" and not push_rewrites(text):
@@ -1934,8 +1949,8 @@ def _repo_origin(directory: str) -> str | None:
 
     A recorded "human" re-imposes the gate on a solo repo as well.
 
-    Fails closed: no repo, no commits, a git error, or several roots that
-    disagree all return None, and the mainline gate stands.
+    Fails closed: no repo, no commits, a shallow clone, a git error, or several
+    roots that disagree all return None, and the mainline gate stands.
     """
     import subprocess
 
@@ -1954,6 +1969,8 @@ def _repo_origin(directory: str) -> str | None:
     roots = repo_root_commits(git)
     if not roots:
         return None
+    if (git("rev-parse", "--is-shallow-repository") or "").strip() != "false":
+        return None  # a shallow clone hides its first commit and other people's commits
 
     overlay = load_origin_db()
     for sha in roots:

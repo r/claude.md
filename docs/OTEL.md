@@ -192,8 +192,11 @@ may hold a space or a line ending in the wrong place. A value saved with a Windo
 the common case. With such a value the spooler still starts and still captures. It forwards
 nothing, logs one line that names the setting, and `/status` shows `"forwarding": "off: ..."` with
 the same reason. Correct the value and restart the service: the queue then drains.
-A token that goes over plain `http://` to a host that is not loopback is sent, with one warning
-line in the log. The log names the cause of a connection failure (`ConnectionRefusedError`,
+A token is never sent over plain `http://` to a host that is not loopback. That setting is the
+same kind of fault: forwarding is off, every batch stays queued, and `/status` names `SPOOL_TOKEN`.
+Use `https://`. A listener on loopback answers `403` to a request whose `Host` header names another
+machine. That stops a web page that points its own name at `127.0.0.1` (DNS rebinding).
+The log names the cause of a connection failure (`ConnectionRefusedError`,
 `gaierror`, `SSLCertVerificationError`) once for each outage. A delivered batch ends the outage.
 A file that is not a spool record moves to `dead/` before any request is made.
 The queue cap evicts dead letters before pending traffic. Retry uses a fixed interval.

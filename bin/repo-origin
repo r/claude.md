@@ -104,6 +104,8 @@ def save_db(path: str, data: Dict[str, Any]) -> None:
 
 
 def inferred_origin(directory: str, roots: List[str]) -> Optional[str]:
+    if (git(directory, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+        return None  # a shallow clone hides its first commit and other people's commits
     for sha in roots:
         trailers = git(
             directory,
